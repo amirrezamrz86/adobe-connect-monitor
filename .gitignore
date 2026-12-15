@@ -1,0 +1,14 @@
+.venv/
+.env
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+sessions/*.jsonl
+sessions/*.json
+samples/*.wav
+samples/*.mp3
+samples/*.ogg
+samples/*.m4a
+samples/*.webm
+samples/*.flac

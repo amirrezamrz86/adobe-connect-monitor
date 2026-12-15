@@ -1,0 +1,1028 @@
+// ==UserScript==
+// @name         Adobe Connect Attendance Monitor (Phase 3 — Read-Only DOM + Strategy C Audio)
+// @namespace    adobe-connect-monitor-phase3
+// @version      0.3.0
+// @description  Read-only DOM sensor + Strategy C WebRTC RMS silence-gated 16kHz WAV streamer for Adobe Connect HTML5 (streams audio ONLY when armed).
+// @match        https://webinar3.um.ac.ir/common/meetinghtml/*
+// @match        *://*.um.ac.ir/common/meetinghtml/*
+// @match        *://*.adobeconnect.com/common/meetinghtml/*
+// @match        *://*/*common/meetinghtml/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  "use strict";
+
+  if (!location.pathname.includes("/common/meetinghtml/")) return;
+
+  const WS_URL = "ws://127.0.0.1:8765";
+  const HYDRATION_GRACE_MS = 8000;
+  const BULK_HISTORY_BATCH_LIMIT = 6;
+  const HEARTBEAT_INTERVAL_MS = 8000;
+  const ROSTER_SCAN_INTERVAL_MS = 4000;
+  const PILL_ID = "ac-p2-monitor-pill";
+
+  // Audio Strategy C Pure-JS RMS Silence Gate Constants
+  const TARGET_SR = 16000;
+  const RMS_SPEECH_THRESHOLD = 0.015;
+  const SILENCE_HANGOVER_MS = 500;
+  const MIN_CHUNK_SAMPLES = Math.floor(TARGET_SR * 1.5); // 1.5s
+  const MAX_CHUNK_SAMPLES = Math.floor(TARGET_SR * 4.5); // 4.5s hard ceiling
+  const OVERLAP_SAMPLES = Math.floor(TARGET_SR * 0.7);   // 0.7s trailing overlap
+  const PREROLL_SAMPLES = Math.floor(TARGET_SR * 0.25);  // 0.25s leading pre-roll
+
+  // Verified um.ac.ir Adobe Connect CSS-module selectors
+  const SEL_CHAT_ROW = '[class*="chatIndividualMessage--"]';
+  const SEL_CHAT_SENDER = '[class*="chatMessageSender--"]';
+  const SEL_CHAT_BODY = '[class*="chatIndividualMessageContent--"]';
+  const SEL_ATTENDEE_NAME = '[class*="attendeeUserName--"]';
+
+  const bootTime = Date.now();
+  let ws = null;
+  let wsConnected = false;
+  let reconnectDelayMs = 2000;
+  let minimized = false;
+
+  // DOM state
+  const seenChatKeys = new Map();
+  const seenTabIds = new Set();
+  const seenPollSigs = new Set();
+  const raisedHandHistory = [];
+  let prevRaisedHandCount = 0;
+  let lastMicActive = false;
+  let lastRosterSig = "";
+  let lastBreakoutSig = "";
+
+  // Audio capture state (Read-only — NEVER mutes or alters user playback)
+  const trackedPCs = new Set();
+  const hookedTrackIds = new Set();
+  let audioCtx = null;
+  let audioMixNode = null;
+  let audioProcessorReady = false;
+  let currentRms = 0;
+
+  // Speech gate buffers
+  let speechActive = false;
+  let silenceStartMs = 0;
+  let speechChunks = [];
+  let speechSampleCount = 0;
+  let preRollBuffer = new Int16Array(0);
+
+  const serverStats = {
+    state: "IDLE",
+    hostsCount: 0,
+    alertsSent: 0,
+    audioArmed: false,
+    audioRemainingSec: 0,
+    audioChunksAnalyzed: 0,
+    geminiTotalTokens: 0,
+  };
+
+  let pillEls = null;
+
+  // ---------------------------------------------------------------------------
+  // 0. WebRTC & Media Audio Hook (Installed immediately at document-start)
+  // ---------------------------------------------------------------------------
+  function resetSpeechGate() {
+    speechActive = false;
+    silenceStartMs = 0;
+    speechChunks = [];
+    speechSampleCount = 0;
+  }
+
+  function concatInt16(arrays, totalLen) {
+    const out = new Int16Array(totalLen);
+    let offset = 0;
+    for (const arr of arrays) {
+      out.set(arr, offset);
+      offset += arr.length;
+    }
+    return out;
+  }
+
+  function downsampleTo16kInt16(float32Input, inputRate) {
+    if (inputRate <= TARGET_SR) {
+      const out = new Int16Array(float32Input.length);
+      for (let i = 0; i < float32Input.length; i += 1) {
+        const s = Math.max(-1, Math.min(1, float32Input[i]));
+        out[i] = s < 0 ? s * 32768 : s * 32767;
+      }
+      return out;
+    }
+    const ratio = inputRate / TARGET_SR;
+    const outLen = Math.floor(float32Input.length / ratio);
+    const out = new Int16Array(outLen);
+    for (let i = 0; i < outLen; i += 1) {
+      const start = Math.floor(i * ratio);
+      const end = Math.min(float32Input.length, Math.floor((i + 1) * ratio));
+      let acc = 0;
+      let count = 0;
+      for (let j = start; j < end; j += 1) {
+        acc += float32Input[j];
+        count += 1;
+      }
+      const avg = count > 0 ? acc / count : 0;
+      const clamped = Math.max(-1, Math.min(1, avg));
+      out[i] = clamped < 0 ? clamped * 32768 : clamped * 32767;
+    }
+    return out;
+  }
+
+  function encodeWavBase64(pcm16, sampleRate) {
+    const byteLength = pcm16.length * 2;
+    const buf = new ArrayBuffer(44 + byteLength);
+    const view = new DataView(buf);
+    const writeStr = (off, str) => {
+      for (let i = 0; i < str.length; i += 1) view.setUint8(off + i, str.charCodeAt(i));
+    };
+
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + byteLength, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); // PCM
+    view.setUint16(22, 1, true); // Mono
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, "data");
+    view.setUint32(40, byteLength, true);
+
+    const outBytes = new Uint8Array(buf);
+    const pcmBytes = new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
+    outBytes.set(pcmBytes, 44);
+
+    // Chunked conversion avoids call-stack limits on large buffers
+    let binary = "";
+    const step = 8192;
+    for (let i = 0; i < outBytes.length; i += step) {
+      const slice = outBytes.subarray(i, Math.min(i + step, outBytes.length));
+      binary += String.fromCharCode.apply(null, slice);
+    }
+    return btoa(binary);
+  }
+
+  function flushSpeechChunk(keepOverlap) {
+    if (speechSampleCount < MIN_CHUNK_SAMPLES) {
+      resetSpeechGate();
+      return;
+    }
+
+    const merged = concatInt16(speechChunks, speechSampleCount);
+    const durationSec = Number((merged.length / TARGET_SR).toFixed(2));
+
+    if (serverStats.audioArmed && wsConnected) {
+      const wavB64 = encodeWavBase64(merged, TARGET_SR);
+      sendEvent("audio_chunk", {
+        mime_type: "audio/wav",
+        sample_rate: TARGET_SR,
+        duration_sec: durationSec,
+        rms: currentRms,
+        data_b64: wavB64,
+      });
+    }
+
+    if (keepOverlap && merged.length > OVERLAP_SAMPLES) {
+      const tail = merged.slice(merged.length - OVERLAP_SAMPLES);
+      speechChunks = [tail];
+      speechSampleCount = tail.length;
+      speechActive = true;
+      silenceStartMs = 0;
+    } else {
+      resetSpeechGate();
+    }
+  }
+
+  function ingestAudioFrame(float32Samples, inputRate) {
+    if (!float32Samples || !float32Samples.length) return;
+
+    // Cheap RMS calculation (always runs so pill shows live audio activity)
+    let sumSq = 0;
+    for (let i = 0; i < float32Samples.length; i += 1) {
+      const v = float32Samples[i];
+      sumSq += v * v;
+    }
+    const rms = Math.sqrt(sumSq / float32Samples.length);
+    currentRms = Number(rms.toFixed(4));
+
+    // Strategy C hard gate: zero encoding and zero WS traffic while disarmed
+    if (!serverStats.audioArmed) {
+      if (speechActive || speechSampleCount > 0) resetSpeechGate();
+      return;
+    }
+
+    const pcm16 = downsampleTo16kInt16(float32Samples, inputRate);
+    if (!pcm16.length) return;
+
+    const now = Date.now();
+    if (rms >= RMS_SPEECH_THRESHOLD) {
+      if (!speechActive) {
+        speechActive = true;
+        silenceStartMs = 0;
+        if (preRollBuffer.length > 0) {
+          speechChunks.push(preRollBuffer);
+          speechSampleCount += preRollBuffer.length;
+          preRollBuffer = new Int16Array(0);
+        }
+      } else {
+        silenceStartMs = 0;
+      }
+      speechChunks.push(pcm16);
+      speechSampleCount += pcm16.length;
+    } else if (speechActive) {
+      // Keep brief trailing silence for natural word endings
+      speechChunks.push(pcm16);
+      speechSampleCount += pcm16.length;
+      if (silenceStartMs === 0) {
+        silenceStartMs = now;
+      } else if (now - silenceStartMs >= SILENCE_HANGOVER_MS) {
+        flushSpeechChunk(false);
+        return;
+      }
+    } else {
+      // Update tiny 0.25s pre-roll ring while idle
+      const combined = concatInt16([preRollBuffer, pcm16], preRollBuffer.length + pcm16.length);
+      preRollBuffer =
+        combined.length > PREROLL_SAMPLES ? combined.slice(combined.length - PREROLL_SAMPLES) : combined;
+    }
+
+    // Hard ceiling flush at 4.5s with 0.7s trailing overlap so surnames aren't sliced
+    if (speechActive && speechSampleCount >= MAX_CHUNK_SAMPLES) {
+      flushSpeechChunk(true);
+    }
+  }
+
+  async function initAudioPipeline() {
+    if (audioProcessorReady) return audioCtx;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+
+    if (!audioCtx) {
+      audioCtx = new AudioCtx();
+      audioCtx.onstatechange = () => updatePill();
+    }
+    if (!audioMixNode) {
+      audioMixNode = audioCtx.createGain();
+      audioMixNode.gain.value = 1.0;
+    }
+
+    // Keep silent sink (gain=0) so browser clocks the graph without altering speaker output
+    const silentSink = audioCtx.createGain();
+    silentSink.gain.value = 0.0;
+    silentSink.connect(audioCtx.destination);
+
+    // Prefer AudioWorklet (off main thread); fall back cleanly to ScriptProcessorNode if CSP blocks Blob URLs
+    if (audioCtx.audioWorklet) {
+      try {
+        const workletSrc = `
+          class AcRmsTapProcessor extends AudioWorkletProcessor {
+            constructor() {
+              super();
+              this._buf = new Float32Array(2048);
+              this._pos = 0;
+            }
+            process(inputs) {
+              const ch = inputs[0] && inputs[0][0];
+              if (!ch) return true;
+              for (let i = 0; i < ch.length; i++) {
+                this._buf[this._pos++] = ch[i];
+                if (this._pos >= this._buf.length) {
+                  this.port.postMessage(this._buf.slice(0));
+                  this._pos = 0;
+                }
+              }
+              return true;
+            }
+          }
+          registerProcessor("ac-rms-tap", AcRmsTapProcessor);
+        `;
+        const blobUrl = URL.createObjectURL(new Blob([workletSrc], { type: "application/javascript" }));
+        await audioCtx.audioWorklet.addModule(blobUrl);
+        URL.revokeObjectURL(blobUrl);
+
+        const workletNode = new AudioWorkletNode(audioCtx, "ac-rms-tap");
+        workletNode.port.onmessage = (ev) => {
+          if (ev.data && ev.data.length) {
+            ingestAudioFrame(ev.data, audioCtx.sampleRate);
+          }
+        };
+        audioMixNode.connect(workletNode);
+        workletNode.connect(silentSink);
+        audioProcessorReady = true;
+        return audioCtx;
+      } catch (err) {
+        console.info("[AC-Monitor] AudioWorklet blocked by CSP, using ScriptProcessor fallback:", err.message);
+      }
+    }
+
+    if (typeof audioCtx.createScriptProcessor === "function") {
+      const sp = audioCtx.createScriptProcessor(4096, 1, 1);
+      sp.onaudioprocess = (ev) => {
+        const ch = ev.inputBuffer.getChannelData(0);
+        ingestAudioFrame(ch, audioCtx.sampleRate);
+      };
+      audioMixNode.connect(sp);
+      sp.connect(silentSink);
+      audioProcessorReady = true;
+    }
+    return audioCtx;
+  }
+
+  function attachAudioTrack(track) {
+    if (!track || track.kind !== "audio" || hookedTrackIds.has(track.id)) return;
+    hookedTrackIds.add(track.id);
+
+    initAudioPipeline()
+      .then((ctx) => {
+        if (!ctx || !audioMixNode) return;
+        const stream = new MediaStream([track]);
+        const src = ctx.createMediaStreamSource(stream);
+        src.connect(audioMixNode);
+        updatePill();
+      })
+      .catch((err) => console.warn("[AC-Monitor] Failed to attach audio track:", err));
+  }
+
+  function scanPeerReceivers(pc) {
+    try {
+      if (typeof pc.getReceivers !== "function") return;
+      for (const r of pc.getReceivers()) {
+        if (r && r.track && r.track.kind === "audio") attachAudioTrack(r.track);
+      }
+    } catch (_) {
+      // Ignore closed peer connections
+    }
+  }
+
+  function registerPeerConnection(pc) {
+    if (!pc || trackedPCs.has(pc)) return;
+    trackedPCs.add(pc);
+    try {
+      pc.addEventListener("track", (ev) => {
+        if (ev.track && ev.track.kind === "audio") attachAudioTrack(ev.track);
+        if (ev.streams && ev.streams.length) {
+          for (const s of ev.streams) {
+            for (const t of s.getAudioTracks()) attachAudioTrack(t);
+          }
+        }
+      });
+    } catch (_) {}
+  }
+
+  function installWebRTCHook() {
+    const patch = (prop) => {
+      const Orig = window[prop];
+      if (!Orig || Orig.__acP3Hooked) return;
+      function WrappedPC(...args) {
+        const pc = new Orig(...args);
+        registerPeerConnection(pc);
+        return pc;
+      }
+      WrappedPC.prototype = Orig.prototype;
+      Object.setPrototypeOf(WrappedPC, Orig);
+      WrappedPC.__acP3Hooked = true;
+      try {
+        window[prop] = WrappedPC;
+      } catch (_) {}
+    };
+    patch("RTCPeerConnection");
+    patch("webkitRTCPeerConnection");
+  }
+
+  function scanMediaElements() {
+    try {
+      const mediaEls = document.querySelectorAll("audio, video");
+      for (const el of mediaEls) {
+        if (el.srcObject && typeof el.srcObject.getAudioTracks === "function") {
+          for (const t of el.srcObject.getAudioTracks()) attachAudioTrack(t);
+        } else if (!el.__acCaptureHooked) {
+          const cap = el.captureStream || el.mozCaptureStream;
+          if (typeof cap === "function") {
+            try {
+              const s = cap.call(el);
+              if (s && typeof s.getAudioTracks === "function") {
+                const tracks = s.getAudioTracks();
+                if (tracks.length > 0) {
+                  el.__acCaptureHooked = true;
+                  for (const t of tracks) attachAudioTrack(t);
+                }
+              }
+            } catch (_) {
+              // Ignore cross-origin/not-playing media elements
+            }
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  // Install WebRTC hook immediately at document-start
+  installWebRTCHook();
+
+  // ---------------------------------------------------------------------------
+  // 1. WebSocket Transport
+  // ---------------------------------------------------------------------------
+  function sendEvent(type, payload = {}) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      ws.send(JSON.stringify({ type, ts: Date.now() / 1000, payload }));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function connectWebSocket() {
+    try {
+      ws = new WebSocket(WS_URL);
+    } catch (_) {
+      scheduleReconnect();
+      return;
+    }
+
+    ws.addEventListener("open", () => {
+      wsConnected = true;
+      reconnectDelayMs = 2000;
+      const roomTitle = document.title || location.hostname;
+      sendEvent("session_hello", {
+        room_title: roomTitle,
+        url: `${location.origin}${location.pathname}`,
+        user_agent: navigator.userAgent.slice(0, 120),
+      });
+      scanRoster(true);
+      updatePill();
+    });
+
+    ws.addEventListener("message", (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "server_status") {
+          const wasArmed = serverStats.audioArmed;
+          serverStats.state = msg.state || "IDLE";
+          serverStats.hostsCount = Number(msg.hosts_count || 0);
+          serverStats.alertsSent = Number(msg.alerts_sent || 0);
+          serverStats.audioArmed = Boolean(msg.audio_armed);
+          serverStats.audioRemainingSec = Number(msg.audio_remaining_sec || 0);
+          serverStats.audioChunksAnalyzed = Number(msg.audio_chunks_analyzed || 0);
+          serverStats.geminiTotalTokens = Number(msg.gemini_total_tokens || 0);
+
+          if (!serverStats.audioArmed && wasArmed) {
+            resetSpeechGate();
+          } else if (serverStats.audioArmed && !wasArmed) {
+            // Try unlocking AudioContext if already allowed
+            if (audioCtx && audioCtx.state === "suspended") {
+              audioCtx.resume().catch(() => {});
+            }
+          }
+          updatePill();
+        } else if (msg.type === "dom_dump_saved") {
+          showToast(`Saved: ${msg.path}`);
+        }
+      } catch (_) {}
+    });
+
+    ws.addEventListener("close", () => {
+      wsConnected = false;
+      serverStats.audioArmed = false;
+      resetSpeechGate();
+      updatePill();
+      scheduleReconnect();
+    });
+
+    ws.addEventListener("error", () => {
+      wsConnected = false;
+      updatePill();
+    });
+  }
+
+  function scheduleReconnect() {
+    setTimeout(() => {
+      reconnectDelayMs = Math.min(reconnectDelayMs * 1.5, 10000);
+      connectWebSocket();
+    }, reconnectDelayMs);
+  }
+
+  function inHydrationGrace() {
+    return Date.now() - bootTime < HYDRATION_GRACE_MS;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. Attendee Roster & Host Auto-Discovery
+  // ---------------------------------------------------------------------------
+  function scanRoster(forceSend = false) {
+    const grid = document.getElementById("attendeeVirtualGrid") || document.getElementById("attendeePodContainerDiv");
+    if (!grid) return;
+
+    const rawRows = Array.from(grid.querySelectorAll('[role="row"], [role="application"]'));
+    rawRows.sort((a, b) => (parseFloat(a.style.top) || 0) - (parseFloat(b.style.top) || 0));
+
+    const hosts = [];
+    const presenters = [];
+    let currentSection = "unknown";
+    let raisedHands = 0;
+
+    for (const row of rawRows) {
+      const role = row.getAttribute("role");
+
+      if (role === "row") {
+        const headerText = (row.textContent || "").replace(/\s+/g, " ").trim();
+        if (/^hosts?\s*\(\d+\)/i.test(headerText) || /^میزبان/.test(headerText)) {
+          currentSection = "hosts";
+        } else if (/^presenters?\s*\(\d+\)/i.test(headerText) || /^ارائه‌?دهنده/.test(headerText)) {
+          currentSection = "presenters";
+        } else if (/^participants?\s*\(\d+\)/i.test(headerText) || /^شرکت‌?کننده/.test(headerText)) {
+          currentSection = "participants";
+        }
+        continue;
+      }
+
+      const hasHand = row.querySelector(
+        '[aria-label*="raise" i], [title*="raise" i], [class*="raiseHand" i], [class*="hand" i]'
+      );
+      if (hasHand) raisedHands += 1;
+
+      const nameEl = row.querySelector(SEL_ATTENDEE_NAME);
+      const name = ((nameEl ? nameEl.textContent : row.textContent) || "").replace(/\s+/g, " ").trim();
+      if (name.length >= 2 && name.length <= 64) {
+        if (currentSection === "hosts" && !hosts.includes(name)) {
+          hosts.push(name);
+        } else if (currentSection === "presenters" && !presenters.includes(name)) {
+          presenters.push(name);
+        }
+      }
+    }
+
+    const sig = `${hosts.join("|")}::${presenters.join("|")}`;
+    if (forceSend || (sig !== lastRosterSig && (hosts.length > 0 || presenters.length > 0))) {
+      lastRosterSig = sig;
+      sendEvent("roster_snapshot", { hosts, presenters });
+    }
+
+    if (!inHydrationGrace() && raisedHands > prevRaisedHandCount) {
+      const delta = raisedHands - prevRaisedHandCount;
+      const now = Date.now();
+      for (let i = 0; i < delta; i += 1) raisedHandHistory.push(now);
+      while (raisedHandHistory.length && now - raisedHandHistory[0] > 10000) {
+        raisedHandHistory.shift();
+      }
+      if (raisedHandHistory.length >= 2) {
+        sendEvent("status_burst", {
+          count: raisedHandHistory.length,
+          status_type: "Raise Hand",
+        });
+        if (raisedHandHistory.length >= 4) raisedHandHistory.length = 0;
+      }
+    }
+    prevRaisedHandCount = raisedHands;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. Chat Pod Message Extractor (with Bulk-Insert History Guard)
+  // ---------------------------------------------------------------------------
+  function pruneSeenChat() {
+    if (seenChatKeys.size <= 600) return;
+    const cutoff = Date.now() - 15 * 60 * 1000;
+    for (const [k, ts] of seenChatKeys.entries()) {
+      if (ts < cutoff) seenChatKeys.delete(k);
+    }
+  }
+
+  function extractChatTupleFromRow(row) {
+    if (!row || row.nodeType !== 1) return null;
+    if (
+      row.closest &&
+      (row.closest(`#${PILL_ID}`) ||
+        row.closest("#chatTabBar") ||
+        row.closest("#chatTypingAreaContainer"))
+    ) {
+      return null;
+    }
+
+    const senderEl = row.querySelector(SEL_CHAT_SENDER);
+    const bodyEl = row.querySelector(SEL_CHAT_BODY);
+    if (senderEl && bodyEl) {
+      const sender = (senderEl.textContent || "").replace(/[:\s]+$/g, "").trim();
+      const text = (bodyEl.textContent || "").replace(/\s+/g, " ").trim();
+      if (sender && text) return { sender, text };
+    }
+
+    const fullText = (row.textContent || "").replace(/\s+/g, " ").trim();
+    if (!fullText || fullText.length > 350) return null;
+    if (/^\d{1,2}:\d{2}(\s*(AM|PM))?$/i.test(fullText)) return null;
+
+    const colonIdx = fullText.indexOf(":");
+    if (colonIdx > 1 && colonIdx < 50) {
+      const sender = fullText.slice(0, colonIdx).trim();
+      const text = fullText.slice(colonIdx + 1).trim();
+      if (sender && text && !/^https?$/i.test(sender)) return { sender, text };
+    }
+    return null;
+  }
+
+  function collectChatRowsFromNode(node, rowSet) {
+    if (!node || node.nodeType !== 1) return;
+    if (node.closest && (node.closest("#chatTabBar") || node.closest("#chatTypingAreaContainer"))) return;
+
+    if (node.matches && node.matches(SEL_CHAT_ROW)) {
+      rowSet.add(node);
+      return;
+    }
+    const nested = node.querySelectorAll ? node.querySelectorAll(SEL_CHAT_ROW) : [];
+    if (nested.length > 0) {
+      for (const r of nested) rowSet.add(r);
+      return;
+    }
+    const parentRow = node.closest ? node.closest(SEL_CHAT_ROW) : null;
+    if (parentRow) rowSet.add(parentRow);
+  }
+
+  function handleChatMutationBatch(rowSet) {
+    if (rowSet.size === 0) return;
+
+    const freshTuples = [];
+    const now = Date.now();
+    for (const row of rowSet) {
+      const tuple = extractChatTupleFromRow(row);
+      if (!tuple) continue;
+      const fp = `${tuple.sender.toLowerCase()}|${tuple.text.toLowerCase()}`;
+      if (seenChatKeys.has(fp)) continue;
+      seenChatKeys.set(fp, now);
+      freshTuples.push(tuple);
+    }
+    pruneSeenChat();
+
+    if (freshTuples.length === 0 || inHydrationGrace()) return;
+    if (freshTuples.length >= BULK_HISTORY_BATCH_LIMIT) {
+      console.info(`[AC-Monitor] Seeded ${freshTuples.length} bulk-loaded chat rows (skipped as history).`);
+      return;
+    }
+
+    for (const tuple of freshTuples) {
+      sendEvent("chat_message", {
+        sender: tuple.sender,
+        text: tuple.text,
+        is_host: false,
+      });
+    }
+  }
+
+  function seedExistingChat() {
+    const area = document.getElementById("chatContentArea") || document.getElementById("chatPod");
+    if (!area) return;
+    const rows = area.querySelectorAll(SEL_CHAT_ROW);
+    const now = Date.now();
+    for (const row of rows) {
+      const tuple = extractChatTupleFromRow(row);
+      if (tuple) seenChatKeys.set(`${tuple.sender.toLowerCase()}|${tuple.text.toLowerCase()}`, now);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. Tier-0 Native UI Trap Watchers
+  // ---------------------------------------------------------------------------
+  function checkPrivateChatTabs() {
+    const tabList = document.getElementById("ChatTabList") || document.getElementById("chatPod");
+    if (!tabList) return;
+    const tabs = tabList.querySelectorAll('[role="tab"]');
+
+    for (const tab of tabs) {
+      const id = tab.id || tab.getAttribute("aria-label") || (tab.textContent || "").trim();
+      if (!id) continue;
+
+      const aria = (tab.getAttribute("aria-label") || "").toLowerCase();
+      const txt = (tab.textContent || "").toLowerCase();
+      const isPublicEveryone = id === "chatIndex_0" || aria.includes("everyone") || txt.includes("everyone");
+
+      if (isPublicEveryone) {
+        seenTabIds.add(id);
+        continue;
+      }
+
+      if (!seenTabIds.has(id)) {
+        seenTabIds.add(id);
+        if (!inHydrationGrace()) {
+          sendEvent("private_chat_opened", {
+            tab_id: id,
+            tab_label: (tab.getAttribute("aria-label") || tab.textContent || id).trim().slice(0, 80),
+          });
+        }
+      }
+    }
+  }
+
+  function checkPollPods() {
+    const polls = document.querySelectorAll(
+      '[id*="poll" i], [class*="pollPod" i], [aria-label*="poll" i], [aria-label*="نظرسنجی"]'
+    );
+    for (const poll of polls) {
+      if (poll.closest && poll.closest(`#${PILL_ID}`)) continue;
+      const rect = poll.getBoundingClientRect();
+      if (rect.width < 40 || rect.height < 40) continue;
+
+      const sig = poll.id || (poll.textContent || "").trim().slice(0, 60);
+      if (!sig || seenPollSigs.has(sig)) continue;
+      seenPollSigs.add(sig);
+
+      if (!inHydrationGrace()) {
+        sendEvent("poll_opened", {
+          question: (poll.textContent || "Poll Pod appeared").replace(/\s+/g, " ").trim().slice(0, 140),
+        });
+      }
+    }
+  }
+
+  function checkMicPermission() {
+    const micButtons = document.querySelectorAll(
+      'button[aria-label*="microphone" i], button[title*="microphone" i], button[aria-label*="میکروفون"], [id*="micButton" i]'
+    );
+    let activeNow = false;
+    let label = "";
+
+    for (const btn of micButtons) {
+      if (btn.closest && btn.closest(`#${PILL_ID}`)) continue;
+      const style = window.getComputedStyle(btn);
+      const visible = style.display !== "none" && style.visibility !== "hidden" && !btn.disabled;
+      if (visible) {
+        activeNow = true;
+        label = btn.getAttribute("aria-label") || btn.getAttribute("title") || btn.id || "Microphone control";
+        break;
+      }
+    }
+
+    if (activeNow && !lastMicActive && !inHydrationGrace()) {
+      sendEvent("mic_granted", { detail: label });
+    }
+    lastMicActive = activeNow;
+  }
+
+  function checkBreakoutBanner() {
+    const banner = document.querySelector(
+      '[class*="breakout" i], [id*="breakout" i], [aria-label*="breakout" i]'
+    );
+    if (!banner || (banner.closest && banner.closest(`#${PILL_ID}`))) return;
+    const text = (banner.textContent || "").replace(/\s+/g, " ").trim();
+    if (!text || text === lastBreakoutSig) return;
+    lastBreakoutSig = text;
+    if (!inHydrationGrace()) sendEvent("breakout_changed", { room: text.slice(0, 100) });
+  }
+
+  function startObservers() {
+    seedExistingChat();
+    checkPrivateChatTabs();
+    checkPollPods();
+    checkMicPermission();
+
+    const observer = new MutationObserver((mutations) => {
+      const batchChatRows = new Set();
+      let checkTabs = false;
+      let checkPolls = false;
+
+      for (const m of mutations) {
+        const targetEl = m.target && m.target.nodeType === 1 ? m.target : null;
+        if (targetEl && targetEl.closest && targetEl.closest(`#${PILL_ID}`)) continue;
+
+        for (const node of m.addedNodes) {
+          if (!node || node.nodeType !== 1) continue;
+          if (node.closest && node.closest(`#${PILL_ID}`)) continue;
+
+          if (node.closest && node.closest("#chatPod")) {
+            collectChatRowsFromNode(node, batchChatRows);
+            if (node.closest("#chatTabBar")) checkTabs = true;
+          } else {
+            checkPolls = true;
+          }
+        }
+      }
+
+      if (batchChatRows.size > 0) handleChatMutationBatch(batchChatRows);
+      if (checkTabs) checkPrivateChatTabs();
+      if (checkPolls) {
+        checkPollPods();
+        checkMicPermission();
+        checkBreakoutBanner();
+      }
+    });
+
+    observer.observe(document.body, { childList: true, subtree: true });
+  }
+
+  function buildDomDump() {
+    const snip = (el, maxLen = 6000) => (el ? el.outerHTML.slice(0, maxLen) : null);
+    const chatPod = document.getElementById("chatPod");
+    const attendeePod = document.getElementById("attendeePodContainerDiv");
+    const pollPod = document.querySelector('[id*="poll" i], [class*="pollPod" i]');
+    const toolbar = document.querySelector('[role="toolbar"], header, [class*="topBar" i], [class*="menuBar" i]');
+
+    return {
+      capturedAt: new Date().toISOString(),
+      url: `${location.origin}${location.pathname}`,
+      audio: {
+        pcCount: trackedPCs.size,
+        trackCount: hookedTrackIds.size,
+        audioCtxState: audioCtx ? audioCtx.state : "not_created",
+        currentRms,
+        armed: serverStats.audioArmed,
+      },
+      chatPodHtml: snip(chatPod, 8000),
+      attendeePodHtml: snip(attendeePod, 4000),
+      pollPodHtml: snip(pollPod, 4000),
+      toolbarHtml: snip(toolbar, 4000),
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5. Collapsible Floating Status Pill (DOM + Live Audio Status)
+  // ---------------------------------------------------------------------------
+  function showToast(text) {
+    if (!pillEls) return;
+    pillEls.toast.textContent = text;
+    setTimeout(() => {
+      if (pillEls && pillEls.toast.textContent === text) pillEls.toast.textContent = "";
+    }, 3500);
+  }
+
+  function updatePill() {
+    if (!pillEls) return;
+    const dot = wsConnected ? "🟢 WS" : "🔴 WS";
+    const armTag = serverStats.audioArmed
+      ? `🎙️ Armed (${Math.ceil(serverStats.audioRemainingSec / 60)}m)`
+      : "🔇 Disarmed";
+    const ctxState = audioCtx ? audioCtx.state : "idle";
+    pillEls.statusLine.textContent = `${dot} | ${serverStats.state} | H:${serverStats.hostsCount} A:${serverStats.alertsSent}`;
+    pillEls.audioLine.textContent = `${armTag} | Trk:${hookedTrackIds.size} RMS:${currentRms.toFixed(3)} (${ctxState}) | Tok:${serverStats.geminiTotalTokens}`;
+  }
+
+  function renderPill() {
+    if (!document.body || document.getElementById(PILL_ID)) return;
+
+    const root = document.createElement("div");
+    root.id = PILL_ID;
+    Object.assign(root.style, {
+      position: "fixed",
+      top: "8px",
+      right: "8px",
+      zIndex: "2147483646",
+      background: "rgba(18, 22, 30, 0.92)",
+      color: "#e6edf3",
+      border: "1px solid #30363d",
+      borderRadius: "8px",
+      padding: "6px 9px",
+      fontFamily: "ui-monospace, Consolas, monospace",
+      fontSize: "11px",
+      lineHeight: "1.35",
+      boxShadow: "0 4px 12px rgba(0,0,0,0.4)",
+    });
+
+    const topRow = document.createElement("div");
+    Object.assign(topRow.style, {
+      display: "flex",
+      alignItems: "center",
+      gap: "8px",
+      justifyContent: "space-between",
+    });
+
+    const statusLine = document.createElement("span");
+    statusLine.style.fontWeight = "600";
+
+    const minBtn = document.createElement("button");
+    minBtn.textContent = "−";
+    Object.assign(minBtn.style, {
+      background: "#21262d",
+      color: "#e6edf3",
+      border: "1px solid #30363d",
+      borderRadius: "4px",
+      cursor: "pointer",
+      padding: "0 5px",
+      fontSize: "11px",
+    });
+
+    topRow.appendChild(statusLine);
+    topRow.appendChild(minBtn);
+
+    const body = document.createElement("div");
+    body.style.marginTop = "4px";
+
+    const audioLine = document.createElement("div");
+    audioLine.style.color = "#8b949e";
+    audioLine.style.fontSize = "10px";
+    audioLine.style.marginBottom = "5px";
+
+    const btnRow = document.createElement("div");
+    Object.assign(btnRow.style, { display: "flex", gap: "5px", flexWrap: "wrap" });
+
+    const makeBtn = (label, onClick) => {
+      const b = document.createElement("button");
+      b.textContent = label;
+      Object.assign(b.style, {
+        background: "#21262d",
+        color: "#e6edf3",
+        border: "1px solid #30363d",
+        borderRadius: "4px",
+        padding: "2px 6px",
+        cursor: "pointer",
+        fontSize: "10px",
+      });
+      b.addEventListener("click", onClick);
+      return b;
+    };
+
+    const unlockBtn = makeBtn("🔊 Unlock Audio", () => {
+      initAudioPipeline().then((ctx) => {
+        if (ctx && ctx.state === "suspended") {
+          ctx.resume().then(() => {
+            showToast("AudioContext running");
+            updatePill();
+          });
+        } else {
+          showToast(ctx ? `AudioContext: ${ctx.state}` : "AudioContext unavailable");
+        }
+        for (const pc of trackedPCs) scanPeerReceivers(pc);
+        scanMediaElements();
+        updatePill();
+      });
+    });
+
+    const dumpBtn = makeBtn("📋 Dump Pod DOM", () => {
+      const dump = buildDomDump();
+      const jsonStr = JSON.stringify(dump, null, 2);
+      console.log("=== AC PHASE 3 DOM DUMP ===\n" + jsonStr + "\n=== END DOM DUMP ===");
+      const sent = sendEvent("dom_dump", dump);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(jsonStr).catch(() => {});
+      }
+      showToast(sent ? "Sent to sessions/ + copied!" : "Copied to clipboard & console");
+    });
+
+    const rescanBtn = makeBtn("🔄 Rescan Hosts", () => {
+      scanRoster(true);
+      checkPrivateChatTabs();
+      checkPollPods();
+      checkMicPermission();
+      for (const pc of trackedPCs) scanPeerReceivers(pc);
+      scanMediaElements();
+      showToast("Rescanned pods & audio");
+    });
+
+    btnRow.appendChild(unlockBtn);
+    btnRow.appendChild(dumpBtn);
+    btnRow.appendChild(rescanBtn);
+
+    const toast = document.createElement("div");
+    toast.style.color = "#3fb950";
+    toast.style.marginTop = "3px";
+    toast.style.minHeight = "12px";
+
+    body.appendChild(audioLine);
+    body.appendChild(btnRow);
+    body.appendChild(toast);
+
+    minBtn.addEventListener("click", () => {
+      minimized = !minimized;
+      body.style.display = minimized ? "none" : "block";
+      minBtn.textContent = minimized ? "+" : "−";
+    });
+
+    root.appendChild(topRow);
+    root.appendChild(body);
+    document.body.appendChild(root);
+
+    pillEls = { statusLine, audioLine, toast };
+    updatePill();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6. DOM Boot Lifecycle (Runs after DOMContentLoaded while WebRTC hook is live)
+  // ---------------------------------------------------------------------------
+  function bootDomUi() {
+    renderPill();
+    startObservers();
+    connectWebSocket();
+
+    setInterval(() => {
+      if (wsConnected) sendEvent("heartbeat", {});
+    }, HEARTBEAT_INTERVAL_MS);
+
+    setInterval(() => {
+      scanRoster(false);
+      checkPrivateChatTabs();
+      checkPollPods();
+      checkMicPermission();
+      checkBreakoutBanner();
+      for (const pc of trackedPCs) scanPeerReceivers(pc);
+      scanMediaElements();
+    }, ROSTER_SCAN_INTERVAL_MS);
+
+    setInterval(() => {
+      updatePill();
+    }, 500);
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bootDomUi, { once: true });
+  } else {
+    bootDomUi();
+  }
+})();
