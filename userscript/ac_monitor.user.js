@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         Adobe Connect Attendance Monitor (Phase 3 — Read-Only DOM + Strategy C Audio)
 // @namespace    adobe-connect-monitor-phase3
-// @version      0.3.0
-// @description  Read-only DOM sensor + Strategy C WebRTC RMS silence-gated 16kHz WAV streamer for Adobe Connect HTML5 (streams audio ONLY when armed).
+// @version      0.3.1
+// @description  پایشگر فقط-خواندنی ادوبی کانکت (چت، نظرسنجی، چت خصوصی، میکروفون و صدای هوشمند استراتژی C) با رابط کاربری فارسی برای اندروید و ویندوز.
 // @match        https://webinar3.um.ac.ir/common/meetinghtml/*
 // @match        *://*.um.ac.ir/common/meetinghtml/*
 // @match        *://*.adobeconnect.com/common/meetinghtml/*
 // @match        *://*/*common/meetinghtml/*
+// @match        *://*.um.ac.ir/*
 // @run-at       document-start
 // @grant        none
 // ==/UserScript==
@@ -37,6 +38,20 @@
   const SEL_CHAT_SENDER = '[class*="chatMessageSender--"]';
   const SEL_CHAT_BODY = '[class*="chatIndividualMessageContent--"]';
   const SEL_ATTENDEE_NAME = '[class*="attendeeUserName--"]';
+
+  // Persian UI status maps
+  const STATE_LABELS_FA = {
+    IDLE: "آماده‌باش",
+    ROLL_CALL_ACTIVE: "کول‌داون",
+    MUTED: "بی‌صدا",
+  };
+
+  const AUDIO_CTX_LABELS_FA = {
+    running: "فعال",
+    suspended: "قفل",
+    closed: "بسته",
+    idle: "آماده",
+  };
 
   const bootTime = Date.now();
   let ws = null;
@@ -155,7 +170,6 @@
     const pcmBytes = new Uint8Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength);
     outBytes.set(pcmBytes, 44);
 
-    // Chunked conversion avoids call-stack limits on large buffers
     let binary = "";
     const step = 8192;
     for (let i = 0; i < outBytes.length; i += step) {
@@ -199,7 +213,6 @@
   function ingestAudioFrame(float32Samples, inputRate) {
     if (!float32Samples || !float32Samples.length) return;
 
-    // Cheap RMS calculation (always runs so pill shows live audio activity)
     let sumSq = 0;
     for (let i = 0; i < float32Samples.length; i += 1) {
       const v = float32Samples[i];
@@ -233,7 +246,6 @@
       speechChunks.push(pcm16);
       speechSampleCount += pcm16.length;
     } else if (speechActive) {
-      // Keep brief trailing silence for natural word endings
       speechChunks.push(pcm16);
       speechSampleCount += pcm16.length;
       if (silenceStartMs === 0) {
@@ -243,13 +255,11 @@
         return;
       }
     } else {
-      // Update tiny 0.25s pre-roll ring while idle
       const combined = concatInt16([preRollBuffer, pcm16], preRollBuffer.length + pcm16.length);
       preRollBuffer =
         combined.length > PREROLL_SAMPLES ? combined.slice(combined.length - PREROLL_SAMPLES) : combined;
     }
 
-    // Hard ceiling flush at 4.5s with 0.7s trailing overlap so surnames aren't sliced
     if (speechActive && speechSampleCount >= MAX_CHUNK_SAMPLES) {
       flushSpeechChunk(true);
     }
@@ -269,12 +279,10 @@
       audioMixNode.gain.value = 1.0;
     }
 
-    // Keep silent sink (gain=0) so browser clocks the graph without altering speaker output
     const silentSink = audioCtx.createGain();
     silentSink.gain.value = 0.0;
     silentSink.connect(audioCtx.destination);
 
-    // Prefer AudioWorklet (off main thread); fall back cleanly to ScriptProcessorNode if CSP blocks Blob URLs
     if (audioCtx.audioWorklet) {
       try {
         const workletSrc = `
@@ -352,9 +360,7 @@
       for (const r of pc.getReceivers()) {
         if (r && r.track && r.track.kind === "audio") attachAudioTrack(r.track);
       }
-    } catch (_) {
-      // Ignore closed peer connections
-    }
+    } catch (_) {}
   }
 
   function registerPeerConnection(pc) {
@@ -410,9 +416,7 @@
                   for (const t of tracks) attachAudioTrack(t);
                 }
               }
-            } catch (_) {
-              // Ignore cross-origin/not-playing media elements
-            }
+            } catch (_) {}
           }
         }
       }
@@ -472,14 +476,13 @@
           if (!serverStats.audioArmed && wasArmed) {
             resetSpeechGate();
           } else if (serverStats.audioArmed && !wasArmed) {
-            // Try unlocking AudioContext if already allowed
             if (audioCtx && audioCtx.state === "suspended") {
               audioCtx.resume().catch(() => {});
             }
           }
           updatePill();
         } else if (msg.type === "dom_dump_saved") {
-          showToast(`Saved: ${msg.path}`);
+          showToast(`ذخیره شد: ${msg.path}`);
         }
       } catch (_) {}
     });
@@ -571,7 +574,7 @@
       if (raisedHandHistory.length >= 2) {
         sendEvent("status_burst", {
           count: raisedHandHistory.length,
-          status_type: "Raise Hand",
+          status_type: "بالا بردن دست",
         });
         if (raisedHandHistory.length >= 4) raisedHandHistory.length = 0;
       }
@@ -728,7 +731,7 @@
 
       if (!inHydrationGrace()) {
         sendEvent("poll_opened", {
-          question: (poll.textContent || "Poll Pod appeared").replace(/\s+/g, " ").trim().slice(0, 140),
+          question: (poll.textContent || "پنجره نظرسنجی باز شد").replace(/\s+/g, " ").trim().slice(0, 140),
         });
       }
     }
@@ -747,7 +750,7 @@
       const visible = style.display !== "none" && style.visibility !== "hidden" && !btn.disabled;
       if (visible) {
         activeNow = true;
-        label = btn.getAttribute("aria-label") || btn.getAttribute("title") || btn.id || "Microphone control";
+        label = btn.getAttribute("aria-label") || btn.getAttribute("title") || btn.id || "کنترل میکروفون";
         break;
       }
     }
@@ -834,7 +837,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 5. Collapsible Floating Status Pill (DOM + Live Audio Status)
+  // 5. Collapsible Floating Status Pill (Persian RTL, Compact for Android & PC)
   // ---------------------------------------------------------------------------
   function showToast(text) {
     if (!pillEls) return;
@@ -846,13 +849,18 @@
 
   function updatePill() {
     if (!pillEls) return;
-    const dot = wsConnected ? "🟢 WS" : "🔴 WS";
+    const connBadge = wsConnected ? "🟢 متصل" : "🔴 قطع";
+    const stateFa = STATE_LABELS_FA[serverStats.state] || serverStats.state;
     const armTag = serverStats.audioArmed
-      ? `🎙️ Armed (${Math.ceil(serverStats.audioRemainingSec / 60)}m)`
-      : "🔇 Disarmed";
-    const ctxState = audioCtx ? audioCtx.state : "idle";
-    pillEls.statusLine.textContent = `${dot} | ${serverStats.state} | H:${serverStats.hostsCount} A:${serverStats.alertsSent}`;
-    pillEls.audioLine.textContent = `${armTag} | Trk:${hookedTrackIds.size} RMS:${currentRms.toFixed(3)} (${ctxState}) | Tok:${serverStats.geminiTotalTokens}`;
+      ? `🎙️ صدا فعال (${Math.max(1, Math.ceil(serverStats.audioRemainingSec / 60))} دقیقه)`
+      : "🔇 صدا خاموش";
+    const rawCtxState = audioCtx ? audioCtx.state : "idle";
+    const ctxFa = AUDIO_CTX_LABELS_FA[rawCtxState] || rawCtxState;
+
+    pillEls.statusLine.textContent =
+      `${connBadge} | ${stateFa} | میزبان: ${serverStats.hostsCount} | هشدار: ${serverStats.alertsSent}`;
+    pillEls.audioLine.textContent =
+      `${armTag} | ترک: ${hookedTrackIds.size} | \u200ERMS: ${currentRms.toFixed(3)}\u200E (${ctxFa}) | توکن: ${serverStats.geminiTotalTokens}`;
   }
 
   function renderPill() {
@@ -860,20 +868,24 @@
 
     const root = document.createElement("div");
     root.id = PILL_ID;
+    root.setAttribute("dir", "rtl");
     Object.assign(root.style, {
       position: "fixed",
       top: "8px",
       right: "8px",
       zIndex: "2147483646",
-      background: "rgba(18, 22, 30, 0.92)",
+      maxWidth: "calc(100vw - 16px)",
+      boxSizing: "border-box",
+      background: "rgba(18, 22, 30, 0.93)",
       color: "#e6edf3",
       border: "1px solid #30363d",
       borderRadius: "8px",
       padding: "6px 9px",
-      fontFamily: "ui-monospace, Consolas, monospace",
+      fontFamily: "Tahoma, Vazirmatn, system-ui, -apple-system, sans-serif",
       fontSize: "11px",
-      lineHeight: "1.35",
-      boxShadow: "0 4px 12px rgba(0,0,0,0.4)",
+      lineHeight: "1.45",
+      textAlign: "right",
+      boxShadow: "0 4px 12px rgba(0,0,0,0.45)",
     });
 
     const topRow = document.createElement("div");
@@ -886,17 +898,21 @@
 
     const statusLine = document.createElement("span");
     statusLine.style.fontWeight = "600";
+    statusLine.title = "وضعیت اتصال به سرور پایتون، حالت مانیتور، تعداد میزبان‌ها و هشدارهای ارسال‌شده";
 
     const minBtn = document.createElement("button");
     minBtn.textContent = "−";
+    minBtn.title = "جمع کردن پنل";
     Object.assign(minBtn.style, {
       background: "#21262d",
       color: "#e6edf3",
       border: "1px solid #30363d",
       borderRadius: "4px",
       cursor: "pointer",
-      padding: "0 5px",
-      fontSize: "11px",
+      padding: "0 6px",
+      fontSize: "12px",
+      lineHeight: "1.3",
+      flexShrink: "0",
     });
 
     topRow.appendChild(statusLine);
@@ -909,66 +925,82 @@
     audioLine.style.color = "#8b949e";
     audioLine.style.fontSize = "10px";
     audioLine.style.marginBottom = "5px";
+    audioLine.title = "وضعیت پایش صدا، تعداد کانال صوتی وصل‌شده، بلندی لحظه‌ای صدا (RMS) و مصرف توکن Gemini";
 
     const btnRow = document.createElement("div");
     Object.assign(btnRow.style, { display: "flex", gap: "5px", flexWrap: "wrap" });
 
-    const makeBtn = (label, onClick) => {
+    const makeBtn = (label, tooltip, onClick) => {
       const b = document.createElement("button");
       b.textContent = label;
+      b.title = tooltip;
       Object.assign(b.style, {
         background: "#21262d",
         color: "#e6edf3",
         border: "1px solid #30363d",
-        borderRadius: "4px",
-        padding: "2px 6px",
+        borderRadius: "5px",
+        padding: "3px 7px",
         cursor: "pointer",
         fontSize: "10px",
+        fontFamily: "inherit",
       });
       b.addEventListener("click", onClick);
       return b;
     };
 
-    const unlockBtn = makeBtn("🔊 Unlock Audio", () => {
-      initAudioPipeline().then((ctx) => {
-        if (ctx && ctx.state === "suspended") {
-          ctx.resume().then(() => {
-            showToast("AudioContext running");
-            updatePill();
-          });
-        } else {
-          showToast(ctx ? `AudioContext: ${ctx.state}` : "AudioContext unavailable");
-        }
+    const unlockBtn = makeBtn(
+      "🔊 فعال‌سازی صدا",
+      "باز کردن قفل صدای مرورگر و اتصال به صدای کلاس برای پایش صوتی",
+      () => {
+        initAudioPipeline().then((ctx) => {
+          if (ctx && ctx.state === "suspended") {
+            ctx.resume().then(() => {
+              showToast("صدای مرورگر فعال شد");
+              updatePill();
+            });
+          } else {
+            const stFa = ctx ? AUDIO_CTX_LABELS_FA[ctx.state] || ctx.state : "در دسترس نیست";
+            showToast(`وضعیت صدای مرورگر: ${stFa}`);
+          }
+          for (const pc of trackedPCs) scanPeerReceivers(pc);
+          scanMediaElements();
+          updatePill();
+        });
+      }
+    );
+
+    const rescanBtn = makeBtn(
+      "🔄 بروزرسانی",
+      "اسکن مجدد لیست استاد/میزبان‌ها، نظرسنجی و ترک‌های صوتی",
+      () => {
+        scanRoster(true);
+        checkPrivateChatTabs();
+        checkPollPods();
+        checkMicPermission();
         for (const pc of trackedPCs) scanPeerReceivers(pc);
         scanMediaElements();
-        updatePill();
-      });
-    });
-
-    const dumpBtn = makeBtn("📋 Dump Pod DOM", () => {
-      const dump = buildDomDump();
-      const jsonStr = JSON.stringify(dump, null, 2);
-      console.log("=== AC PHASE 3 DOM DUMP ===\n" + jsonStr + "\n=== END DOM DUMP ===");
-      const sent = sendEvent("dom_dump", dump);
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(jsonStr).catch(() => {});
+        showToast("لیست میزبان‌ها و صدا بروزرسانی شد");
       }
-      showToast(sent ? "Sent to sessions/ + copied!" : "Copied to clipboard & console");
-    });
+    );
 
-    const rescanBtn = makeBtn("🔄 Rescan Hosts", () => {
-      scanRoster(true);
-      checkPrivateChatTabs();
-      checkPollPods();
-      checkMicPermission();
-      for (const pc of trackedPCs) scanPeerReceivers(pc);
-      scanMediaElements();
-      showToast("Rescanned pods & audio");
-    });
+    const dumpBtn = makeBtn(
+      "📋 کپی ساختار صفحه",
+      "ذخیره ساختار HTML صفحه در پوشه sessions و کپی در کلیپ‌بورد (فقط برای عیب‌یابی)",
+      () => {
+        const dump = buildDomDump();
+        const jsonStr = JSON.stringify(dump, null, 2);
+        console.log("=== AC PHASE 3 DOM DUMP ===\n" + jsonStr + "\n=== END DOM DUMP ===");
+        const sent = sendEvent("dom_dump", dump);
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(jsonStr).catch(() => {});
+        }
+        showToast(sent ? "در پوشه sessions ذخیره و کپی شد!" : "در کلیپ‌بورد و کنسول کپی شد");
+      }
+    );
 
     btnRow.appendChild(unlockBtn);
-    btnRow.appendChild(dumpBtn);
     btnRow.appendChild(rescanBtn);
+    btnRow.appendChild(dumpBtn);
 
     const toast = document.createElement("div");
     toast.style.color = "#3fb950";
@@ -983,6 +1015,7 @@
       minimized = !minimized;
       body.style.display = minimized ? "none" : "block";
       minBtn.textContent = minimized ? "+" : "−";
+      minBtn.title = minimized ? "باز کردن پنل" : "جمع کردن پنل";
     });
 
     root.appendChild(topRow);
