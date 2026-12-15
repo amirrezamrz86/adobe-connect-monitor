@@ -1,13 +1,11 @@
 """
-Phase 1 — Spike 4: Python 3.14.7 Dependency Audit + Telegram PROXY_URL Smoke Test.
-
-Verifies clean package imports on Python 3.14.7, measures Telegram alert delivery
-latency through optional PROXY_URL, and confirms inline button callback round-trip.
+Environment Audit + Telegram PROXY_URL Smoke Test (Windows 11 & Android Termux compatible).
 """
 
 from __future__ import annotations
 
 import asyncio
+import difflib
 import importlib.metadata
 import json
 import os
@@ -15,7 +13,6 @@ import sys
 import time
 from typing import Any
 
-# Ensure Windows PowerShell stdout/stderr handle Persian UTF-8 and emojis cleanly
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 if hasattr(sys.stderr, "reconfigure"):
@@ -34,25 +31,31 @@ def normalize_proxy_url(raw_proxy: str | None) -> str | None:
 
 
 def audit_environment() -> dict[str, Any]:
-    packages = ["httpx", "socksio", "websockets", "pydantic", "rapidfuzz", "python-dotenv"]
+    packages = ["httpx", "socksio", "websockets", "python-dotenv", "rapidfuzz"]
     versions: dict[str, str] = {}
     for pkg in packages:
         try:
             versions[pkg] = importlib.metadata.version(pkg)
         except importlib.metadata.PackageNotFoundError:
-            versions[pkg] = "MISSING"
+            versions[pkg] = "OPTIONAL (difflib fallback)" if pkg == "rapidfuzz" else "MISSING"
 
-    # Quick RapidFuzz Persian + Finglish sanity check
-    from rapidfuzz import fuzz
+    try:
+        from rapidfuzz import fuzz
 
-    fa_score = round(fuzz.ratio("امیررضا", "امیر رضا"), 1)
-    finglish_score = round(fuzz.ratio("hazeram", "hazer"), 1)
+        fuzzy_engine = "rapidfuzz"
+        fa_score = round(float(fuzz.ratio("امیررضا", "امیر رضا")), 1)
+        finglish_score = round(float(fuzz.ratio("hazeram", "hazer")), 1)
+    except ImportError:
+        fuzzy_engine = "difflib (Termux fallback)"
+        fa_score = round(difflib.SequenceMatcher(None, "امیررضا", "امیر رضا").ratio() * 100.0, 1)
+        finglish_score = round(difflib.SequenceMatcher(None, "hazeram", "hazer").ratio() * 100.0, 1)
 
     return {
         "python_version": sys.version.split()[0],
         "platform": sys.platform,
+        "fuzzy_engine": fuzzy_engine,
         "packages": versions,
-        "rapidfuzz_sanity": {
+        "fuzzy_sanity": {
             "persian_ratio": fa_score,
             "finglish_ratio": finglish_score,
         },
@@ -81,7 +84,6 @@ async def run_telegram_test(
     }
 
     async with httpx.AsyncClient(proxy=proxy_url, timeout=20.0) as client:
-        # 1. Verify Bot token + network latency via getMe
         t0 = time.perf_counter()
         try:
             r_me = await client.get(f"{base}/getMe")
@@ -98,14 +100,14 @@ async def run_telegram_test(
             report["errors"].append(f"getMe exception: {type(exc).__name__}: {exc}")
             return report
 
-        # 2. Drain existing update offset before sending test message
         offset = 0
         try:
-            r_upd = await client.get(f"{base}/getUpdates", params={"timeout": 0, "allowed_updates": '["callback_query"]'})
+            r_upd = await client.get(
+                f"{base}/getUpdates",
+                params={"timeout": 0, "allowed_updates": '["callback_query"]'},
+            )
             if r_upd.status_code == 409:
-                report["errors"].append(
-                    "HTTP 409 Conflict: This bot has an active webhook. Run deleteWebhook or use a fresh test bot."
-                )
+                report["errors"].append("HTTP 409 Conflict: Bot has an active webhook.")
                 return report
             upd_json = r_upd.json()
             if upd_json.get("ok") and upd_json.get("result"):
@@ -113,18 +115,17 @@ async def run_telegram_test(
         except Exception as exc:
             report["errors"].append(f"Initial getUpdates warning: {exc}")
 
-        # 3. Send sample urgent alert with inline buttons
         text = (
-            "🚨 *PHASE 1 SMOKE TEST — ALERT*\n"
-            "• Persian check: «حضور و غیاب شروع شد»\n"
-            "• Finglish burst: 5 students sent `hazer` / `1`\n\n"
-            "👇 Tap either button within 60s to verify callback round-trip:"
+            "🚨 <b>تست اتصال مانیتور ادوبی کانکت</b>\n"
+            "• پلتفرم: <code>" + sys.platform + "</code>\n"
+            "• تست فارسی: «حضور و غیاب شروع شد»\n\n"
+            "👇 یکی از دکمه‌های زیر را طی ۶۰ ثانیه بزنید:"
         )
         reply_markup = {
             "inline_keyboard": [
                 [
-                    {"text": "✅ Ack", "callback_data": "p1_ack"},
-                    {"text": "🎙️ Arm Audio", "callback_data": "p1_arm"},
+                    {"text": "✅ تایید", "callback_data": "p1_ack"},
+                    {"text": "🎙️ فعال‌سازی صدا", "callback_data": "p1_arm"},
                 ]
             ]
         }
@@ -136,7 +137,7 @@ async def run_telegram_test(
                 json={
                     "chat_id": chat_id,
                     "text": text,
-                    "parse_mode": "Markdown",
+                    "parse_mode": "HTML",
                     "reply_markup": reply_markup,
                 },
             )
@@ -155,8 +156,7 @@ async def run_telegram_test(
             report["errors"].append(f"sendMessage exception: {type(exc).__name__}: {exc}")
             return report
 
-        # 4. Poll getUpdates for button tap
-        print(f"Waiting up to {wait_seconds}s for you to tap [✅ Ack] or [🎙️ Arm Audio] in Telegram...")
+        print(f"Waiting up to {wait_seconds}s for you to tap a button in Telegram...")
         deadline = time.perf_counter() + wait_seconds
         poll_start = time.perf_counter()
 
@@ -188,12 +188,11 @@ async def run_telegram_test(
                         report["callback_data"] = cb_data
                         report["callback_wait_sec"] = round(time.perf_counter() - poll_start, 2)
 
-                        # Acknowledge callback so Telegram removes the loading spinner
                         await client.post(
                             f"{base}/answerCallbackQuery",
                             json={
                                 "callback_query_id": cq["id"],
-                                "text": f"Received: {cb_data}",
+                                "text": f"دریافت شد: {cb_data}",
                                 "show_alert": False,
                             },
                         )
@@ -232,9 +231,9 @@ async def main() -> int:
         "env_audit": env_audit,
         "telegram_smoke_test": tg_report,
     }
-    print("\n=== PHASE 1 SPIKE 4 REPORT ===")
+    print("\n=== TELEGRAM SMOKE TEST REPORT ===")
     print(json.dumps(final_report, ensure_ascii=False, indent=2))
-    print("=== END SPIKE 4 REPORT ===")
+    print("=== END REPORT ===")
 
     ok = tg_report["get_me_ok"] and tg_report["send_message_ok"] and tg_report["callback_received"]
     return 0 if ok else 1

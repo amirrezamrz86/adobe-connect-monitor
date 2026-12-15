@@ -8,7 +8,7 @@ Phase 3: Strategy C Ultra-Frugal Gemini Audio Analyzer.
 - Resilience: fast 1-retry + automatic failover from primary model (gemini-3.5-flash-lite)
   to fallback model (gemini-3.1-flash-lite) on HTTP 503/429/5xx or timeout.
 - Pure-Python 15-second audio ring buffer (stdlib `wave` concatenation, zero ffmpeg).
-- User-facing Telegram alerts localized in clear, scannable Persian.
+- Pure-Python stdlib dataclasses (zero Pydantic/Rust dependency).
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import json
 import logging
 import time
 import wave
@@ -24,7 +25,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
-from pydantic import BaseModel, Field
 
 from src.config import MonitorConfig
 from src.detector import AlertCandidate
@@ -48,11 +48,37 @@ ROLLCALL_SNIPPET_CUES: tuple[str, ...] = (
 )
 
 
-class GeminiAudioVerdict(BaseModel):
-    a: int = Field(..., ge=0, le=2)
-    t: str = Field(...)
-    n: bool = Field(...)
-    s: str = Field(default="")
+@dataclass
+class GeminiAudioVerdict:
+    a: int
+    t: str
+    n: bool
+    s: str = ""
+
+    def model_dump(self) -> dict[str, Any]:
+        return {"a": self.a, "t": self.t, "n": self.n, "s": self.s}
+
+    @classmethod
+    def model_validate_json(cls, raw_json: str) -> "GeminiAudioVerdict":
+        data = json.loads(raw_json)
+        if not isinstance(data, dict):
+            raise ValueError("Expected JSON object for GeminiAudioVerdict")
+
+        a_val = data.get("a")
+        t_val = data.get("t")
+        n_val = data.get("n")
+        s_val = data.get("s", "")
+
+        if isinstance(a_val, bool) or not isinstance(a_val, int) or not (0 <= a_val <= 2):
+            raise ValueError(f"Invalid 'a' value: {a_val!r}")
+        if not isinstance(t_val, str):
+            raise ValueError(f"Invalid 't' value: {t_val!r}")
+        if not isinstance(n_val, bool):
+            raise ValueError(f"Invalid 'n' value: {n_val!r}")
+        if not isinstance(s_val, str):
+            raise ValueError(f"Invalid 's' value: {s_val!r}")
+
+        return cls(a=a_val, t=t_val, n=n_val, s=s_val)
 
 
 @dataclass
@@ -183,7 +209,6 @@ class GeminiAudioAnalyzer:
         self.ring_buffer = AudioRingBuffer(max_seconds=config.audio_ring_buffer_sec)
         self.prompt_text = self.build_micro_prompt()
 
-        # Per-session usage counters
         self.chunks_analyzed: int = 0
         self.chunks_failed: int = 0
         self.failovers: int = 0
@@ -367,7 +392,6 @@ class GeminiAudioAnalyzer:
                 bypasses_cooldown=True,
             )
 
-        # a == 1 (general verbal roll call / spot check / verbal chat prompt)
         title = "حضور و غیاب صوتی (تایید با چت)" if chat_fusion_summary else "حضور و غیاب صوتی / بررسی حضور"
         return AlertCandidate(
             severity="HIGH",
@@ -385,10 +409,6 @@ class GeminiAudioAnalyzer:
         duration_sec: float = 3.5,
         chat_fusion_summary: str | None = None,
     ) -> AudioAnalysisOutcome:
-        """
-        Records the chunk into the 15s ring buffer and sends it to Gemini with
-        automatic primary -> fallback failover on 503/429/timeout.
-        """
         self.ring_buffer.push(audio_bytes, mime_type, duration_sec)
 
         if not self.is_configured:

@@ -3,17 +3,17 @@ Tier 0 (Instant UI Traps) + Tier 1 (Bilingual Host Prompts, Name Radar,
 12-Second Cross-Script / Self-Name / Consensus Chat Burst Engine) +
 Phase 3 Weak-Signal Detector & Cross-Channel Chat Context Helper.
 User-facing Telegram alert text is localized in concise, scannable Persian.
+Pure-Python stdlib dataclasses (zero Pydantic/Rust dependency).
 """
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
-
-from pydantic import BaseModel, Field
 
 from src.config import MonitorConfig
 from src.normalizer import (
@@ -94,10 +94,35 @@ WEAK_STUDENT_FINGLISH_TERMS: tuple[str, ...] = (
 )
 
 
-class ClientEvent(BaseModel):
+@dataclass
+class ClientEvent:
     type: str
     ts: float | None = None
-    payload: dict[str, Any] = Field(default_factory=dict)
+    payload: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def model_validate_json(cls, raw_json: str) -> "ClientEvent":
+        data = json.loads(raw_json)
+        if not isinstance(data, dict):
+            raise ValueError("Expected JSON object for ClientEvent")
+
+        etype = data.get("type")
+        if not isinstance(etype, str) or not etype:
+            raise ValueError(f"Invalid 'type' field: {etype!r}")
+
+        ts = data.get("ts")
+        if ts is not None:
+            if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+                raise ValueError(f"Invalid 'ts' field: {ts!r}")
+            ts = float(ts)
+
+        payload = data.get("payload")
+        if payload is None:
+            payload = {}
+        elif not isinstance(payload, dict):
+            raise ValueError(f"Invalid 'payload' field: expected dict, got {type(payload).__name__}")
+
+        return cls(type=etype, ts=ts, payload=payload)
 
 
 @dataclass
@@ -336,7 +361,6 @@ class AttendanceDetector:
         if not cleaned_text:
             return []
 
-        # Ignore our own outgoing messages so typing our own name/reply never self-triggers
         if not explicit_is_host and self.is_sender_self(sender):
             return []
 

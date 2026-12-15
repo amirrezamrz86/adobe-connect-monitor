@@ -1,7 +1,6 @@
 httpx[socks]>=0.27.0
 websockets>=13.0
-pydantic>=2.9.0
 python-dotenv>=1.0.1
-# Optional on Android Termux (src/normalizer.py falls back automatically to stdlib difflib)
-rapidfuzz>=3.10.0
 pytest>=8.3.0
+# Optional (faster fuzzy matching on Windows; Termux uses built-in stdlib difflib automatically)
+# rapidfuzz>=3.10.0

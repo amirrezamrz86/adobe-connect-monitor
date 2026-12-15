@@ -1,6 +1,7 @@
 """
 Localhost WebSocket server (ws://127.0.0.1:8765) receiving read-only DOM events and
 Strategy C armed audio chunks from userscript/ac_monitor.user.js.
+Pure-Python stdlib validation (zero Pydantic dependency).
 """
 
 from __future__ import annotations
@@ -13,7 +14,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from pydantic import ValidationError
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
@@ -215,7 +215,7 @@ class MonitorServer:
                     continue
                 try:
                     event = ClientEvent.model_validate_json(raw_msg)
-                except ValidationError as exc:
+                except ValueError as exc:
                     logger.warning("Ignoring malformed event: %s", exc)
                     continue
 
@@ -248,8 +248,6 @@ class MonitorServer:
                     else:
                         self._spawn_audio_task(event.payload)
                     continue
-
-
 
                 if event.type == "session_hello":
                     room = str(event.payload.get("room_title") or event.payload.get("url") or "Adobe Connect")
@@ -292,7 +290,6 @@ class MonitorServer:
 
     async def watchdog_loop(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
-            # 1. Dead-Man's-Switch browser heartbeat watchdog
             wd_alert = self.state_machine.check_watchdog()
             if wd_alert is not None:
                 logger.error("[WATCHDOG] %s — %s", wd_alert.title, wd_alert.evidence)
@@ -305,7 +302,6 @@ class MonitorServer:
                 )
                 await self.telegram.send_alert(wd_alert)
 
-            # 2. Strategy C safety auto-disarm timeout watchdog
             timeout_alert = self.state_machine.check_audio_timeout()
             if timeout_alert is not None:
                 logger.info("[AUDIO TIMEOUT] %s", timeout_alert.evidence)
@@ -330,6 +326,6 @@ class MonitorServer:
             self.handle_connection,
             self.config.ws_host,
             self.config.ws_port,
-            max_size=4 * 1024 * 1024,  # Allow up to 4 MB audio chunk frames safely
+            max_size=4 * 1024 * 1024,
         ):
             await stop_event.wait()
