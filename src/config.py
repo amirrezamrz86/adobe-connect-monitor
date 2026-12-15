@@ -1,12 +1,12 @@
-"""Typed runtime configuration loaded from .env (Phase 2 + Phase 3)."""
+"""Typed runtime configuration loaded from .env (Phase 2 + Phase 3, stdlib dataclasses)."""
 
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field
 
 
 def normalize_proxy_url(raw_proxy: str | None) -> str | None:
@@ -30,15 +30,16 @@ def parse_bool(raw: str | None, default: bool) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-class MonitorConfig(BaseModel):
+@dataclass
+class MonitorConfig:
     telegram_bot_token: str
     telegram_chat_id: str
     proxy_url: str | None = None
 
-    target_names_fa: list[str] = Field(default_factory=list)
-    target_names_finglish: list[str] = Field(default_factory=list)
-    neighbor_names_fa: list[str] = Field(default_factory=list)
-    extra_professor_names: list[str] = Field(default_factory=list)
+    target_names_fa: list[str] = field(default_factory=list)
+    target_names_finglish: list[str] = field(default_factory=list)
+    neighbor_names_fa: list[str] = field(default_factory=list)
+    extra_professor_names: list[str] = field(default_factory=list)
 
     ws_host: str = "127.0.0.1"
     ws_port: int = 8765
@@ -48,10 +49,10 @@ class MonitorConfig(BaseModel):
     cooldown_sec: float = 180.0
     watchdog_timeout_sec: float = 25.0
 
-    lms_domains: list[str] = Field(
+    lms_domains: list[str] = field(
         default_factory=lambda: ["um.ac.ir", "forms.gle", "docs.google.com", "porsline.ir"]
     )
-    sessions_dir: Path = Path("sessions")
+    sessions_dir: Path = field(default_factory=lambda: Path("sessions"))
 
     # Phase 3: Strategy C Ultra-Frugal Gemini Audio
     gemini_api_key: str = ""
@@ -63,6 +64,10 @@ class MonitorConfig(BaseModel):
     auto_arm_cooldown_sec: float = 300.0
     audio_ring_buffer_sec: float = 15.0
     audio_request_timeout_sec: float = 12.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.sessions_dir, Path):
+            self.sessions_dir = Path(self.sessions_dir)
 
     @classmethod
     def from_env(cls, env_path: str | Path | None = None) -> "MonitorConfig":
@@ -84,7 +89,6 @@ class MonitorConfig(BaseModel):
             or "gemini-3.5-flash-lite"
         ).strip()
         fallback_model = (os.getenv("GEMINI_AUDIO_FALLBACK_MODEL") or "gemini-3.1-flash-lite").strip()
-
 
         raw_lms = parse_csv_list(os.getenv("LMS_DOMAINS"))
         return cls(
