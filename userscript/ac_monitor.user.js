@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Adobe Connect Attendance Monitor (Phase 3 — Read-Only DOM + Strategy C Audio)
 // @namespace    adobe-connect-monitor-phase3
-// @version      0.3.2
-// @description  پایشگر فقط-خواندنی ادوبی کانکت (چت، نظرسنجی، چت خصوصی، میکروفون و صدای هوشمند استراتژی C شامل AudioWorklet) با رابط کاربری فارسی برای اندروید و ویندوز.
+// @version      0.3.3
+// @description  پایشگر فقط-خواندنی ادوبی کانکت (چت، نظرسنجی، چت خصوصی، میکروفون و صدای هوشمند استراتژی C شامل AudioWorklet) با پنل شناور قابل جابه‌جایی برای اندروید و ویندوز.
 // @match        https://webinar3.um.ac.ir/common/meetinghtml/*
 // @match        *://*.um.ac.ir/common/meetinghtml/*
 // @match        *://*.adobeconnect.com/common/meetinghtml/*
@@ -23,6 +23,9 @@
   const HEARTBEAT_INTERVAL_MS = 8000;
   const ROSTER_SCAN_INTERVAL_MS = 4000;
   const PILL_ID = "ac-p2-monitor-pill";
+  const PILL_POS_STORAGE_KEY = "ac_monitor_pill_pos_v1";
+  const PILL_MARGIN_PX = 8;
+  const DRAG_THRESHOLD_PX = 4;
 
   // Audio Strategy C Pure-JS RMS Silence Gate Constants
   const TARGET_SR = 16000;
@@ -58,6 +61,11 @@
   let wsConnected = false;
   let reconnectDelayMs = 2000;
   let minimized = false;
+
+  // Pill drag state
+  let pillHasCustomPos = false;
+  let pillIsDragging = false;
+  let pillSuppressClickUntil = 0;
 
   // DOM state
   const seenChatKeys = new Map();
@@ -1021,8 +1029,171 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 5. Collapsible Floating Status Pill (Persian RTL, Compact for Android & PC)
+  // 5. Draggable Collapsible Floating Status Pill (Mouse + Touch + Viewport Clamp)
   // ---------------------------------------------------------------------------
+  function loadSavedPillPosition() {
+    try {
+      const raw = localStorage.getItem(PILL_POS_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (
+        parsed &&
+        typeof parsed.left === "number" &&
+        typeof parsed.top === "number" &&
+        Number.isFinite(parsed.left) &&
+        Number.isFinite(parsed.top)
+      ) {
+        return { left: parsed.left, top: parsed.top };
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function savePillPosition(left, top) {
+    try {
+      localStorage.setItem(
+        PILL_POS_STORAGE_KEY,
+        JSON.stringify({ left: Math.round(left), top: Math.round(top) })
+      );
+    } catch (_) {}
+  }
+
+  function clearSavedPillPosition() {
+    try {
+      localStorage.removeItem(PILL_POS_STORAGE_KEY);
+    } catch (_) {}
+  }
+
+  function clampCoords(left, top, width, height) {
+    const vw = window.visualViewport ? window.visualViewport.width : window.innerWidth;
+    const vh = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+    const maxLeft = Math.max(PILL_MARGIN_PX, vw - width - PILL_MARGIN_PX);
+    const maxTop = Math.max(PILL_MARGIN_PX, vh - height - PILL_MARGIN_PX);
+    return {
+      left: Math.min(Math.max(PILL_MARGIN_PX, left), maxLeft),
+      top: Math.min(Math.max(PILL_MARGIN_PX, top), maxTop),
+    };
+  }
+
+  function applyPillPosition(root, left, top, persist = false) {
+    const rect = root.getBoundingClientRect();
+    const clamped = clampCoords(left, top, rect.width || 240, rect.height || 40);
+    root.style.left = `${clamped.left}px`;
+    root.style.top = `${clamped.top}px`;
+    root.style.right = "auto";
+    pillHasCustomPos = true;
+    if (persist) savePillPosition(clamped.left, clamped.top);
+    return clamped;
+  }
+
+  function clampPillToViewport(persist = false) {
+    if (!pillEls || !pillEls.root || !pillHasCustomPos || pillIsDragging) return;
+    const root = pillEls.root;
+    const rect = root.getBoundingClientRect();
+    const currentLeft = parseFloat(root.style.left);
+    const currentTop = parseFloat(root.style.top);
+    const baseLeft = Number.isFinite(currentLeft) ? currentLeft : rect.left;
+    const baseTop = Number.isFinite(currentTop) ? currentTop : rect.top;
+    applyPillPosition(root, baseLeft, baseTop, persist);
+  }
+
+  function enablePillDragging(root, handle) {
+    let activePointerId = null;
+    let startX = 0;
+    let startY = 0;
+    let originLeft = 0;
+    let originTop = 0;
+    let moved = false;
+
+    handle.style.cursor = "grab";
+    handle.style.touchAction = "none";
+    handle.style.userSelect = "none";
+    handle.style.webkitUserSelect = "none";
+
+    // Prevent accidental button clicks immediately after a drag ends
+    root.addEventListener(
+      "click",
+      (ev) => {
+        if (Date.now() < pillSuppressClickUntil) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+      },
+      true
+    );
+
+    handle.addEventListener("pointerdown", (ev) => {
+      // Never start dragging from any button (collapse toggle, action buttons, etc.)
+      if (ev.target && ev.target.closest && ev.target.closest("button")) return;
+      if (ev.pointerType === "mouse" && ev.button !== 0) return;
+
+      const rect = root.getBoundingClientRect();
+      activePointerId = ev.pointerId;
+      startX = ev.clientX;
+      startY = ev.clientY;
+      originLeft = rect.left;
+      originTop = rect.top;
+      moved = false;
+
+      try {
+        handle.setPointerCapture(ev.pointerId);
+      } catch (_) {}
+    });
+
+    handle.addEventListener("pointermove", (ev) => {
+      if (activePointerId === null || ev.pointerId !== activePointerId) return;
+
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+
+      moved = true;
+      pillIsDragging = true;
+      handle.style.cursor = "grabbing";
+      applyPillPosition(root, originLeft + dx, originTop + dy, false);
+    });
+
+    const finishDrag = (ev) => {
+      if (activePointerId === null || ev.pointerId !== activePointerId) return;
+      try {
+        if (handle.hasPointerCapture && handle.hasPointerCapture(ev.pointerId)) {
+          handle.releasePointerCapture(ev.pointerId);
+        }
+      } catch (_) {}
+
+      activePointerId = null;
+      handle.style.cursor = "grab";
+
+      if (moved) {
+        pillSuppressClickUntil = Date.now() + 300;
+        const rect = root.getBoundingClientRect();
+        applyPillPosition(root, rect.left, rect.top, true);
+      }
+      pillIsDragging = false;
+    };
+
+    handle.addEventListener("pointerup", finishDrag);
+    handle.addEventListener("pointercancel", finishDrag);
+
+    // Double-click on header resets pill to default top-right position
+    handle.addEventListener("dblclick", (ev) => {
+      if (ev.target && ev.target.closest && ev.target.closest("button")) return;
+      clearSavedPillPosition();
+      pillHasCustomPos = false;
+      root.style.left = "auto";
+      root.style.right = `${PILL_MARGIN_PX}px`;
+      root.style.top = `${PILL_MARGIN_PX}px`;
+      showToast("موقعیت پنل به گوشه بالا-راست برگشت");
+    });
+
+    const onViewportChange = () => clampPillToViewport(true);
+    window.addEventListener("resize", onViewportChange);
+    window.addEventListener("orientationchange", () => setTimeout(onViewportChange, 150));
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", onViewportChange);
+    }
+  }
+
   function showToast(text) {
     if (!pillEls) return;
     pillEls.toast.textContent = text;
@@ -1045,6 +1216,10 @@
       `${connBadge} | ${stateFa} | میزبان: ${serverStats.hostsCount} | هشدار: ${serverStats.alertsSent}`;
     pillEls.audioLine.textContent =
       `${armTag} | ترک: ${getTotalTrackCount()} | \u200ERMS: ${currentRms.toFixed(3)}\u200E (${ctxFa}) | توکن: ${serverStats.geminiTotalTokens}`;
+
+    if (pillHasCustomPos && !pillIsDragging) {
+      clampPillToViewport(false);
+    }
   }
 
   function renderPill() {
@@ -1055,8 +1230,8 @@
     root.setAttribute("dir", "rtl");
     Object.assign(root.style, {
       position: "fixed",
-      top: "8px",
-      right: "8px",
+      top: `${PILL_MARGIN_PX}px`,
+      right: `${PILL_MARGIN_PX}px`,
       zIndex: "2147483646",
       maxWidth: "calc(100vw - 16px)",
       boxSizing: "border-box",
@@ -1073,18 +1248,44 @@
     });
 
     const topRow = document.createElement("div");
+    topRow.title = "برای جابه‌جایی پنل، این نوار را بکشید (دوبار کلیک برای بازگشت به جای اولیه)";
     Object.assign(topRow.style, {
       display: "flex",
       alignItems: "center",
-      gap: "8px",
+      gap: "7px",
       justifyContent: "space-between",
+    });
+
+    const handleWrap = document.createElement("div");
+    Object.assign(handleWrap.style, {
+      display: "flex",
+      alignItems: "center",
+      gap: "6px",
+      minWidth: "0",
+      flex: "1",
+    });
+
+    const dragGrip = document.createElement("span");
+    dragGrip.textContent = "⠿";
+    dragGrip.setAttribute("aria-label", "دستگیره جابه‌جایی");
+    Object.assign(dragGrip.style, {
+      color: "#8b949e",
+      fontSize: "13px",
+      lineHeight: "1",
+      flexShrink: "0",
     });
 
     const statusLine = document.createElement("span");
     statusLine.style.fontWeight = "600";
-    statusLine.title = "وضعیت اتصال به سرور پایتون، حالت مانیتور، تعداد میزبان‌ها و هشدارهای ارسال‌شده";
+    statusLine.style.overflow = "hidden";
+    statusLine.style.textOverflow = "ellipsis";
+    statusLine.style.whiteSpace = "nowrap";
+
+    handleWrap.appendChild(dragGrip);
+    handleWrap.appendChild(statusLine);
 
     const minBtn = document.createElement("button");
+    minBtn.type = "button";
     minBtn.textContent = "−";
     minBtn.title = "جمع کردن پنل";
     Object.assign(minBtn.style, {
@@ -1099,7 +1300,7 @@
       flexShrink: "0",
     });
 
-    topRow.appendChild(statusLine);
+    topRow.appendChild(handleWrap);
     topRow.appendChild(minBtn);
 
     const body = document.createElement("div");
@@ -1116,6 +1317,7 @@
 
     const makeBtn = (label, tooltip, onClick) => {
       const b = document.createElement("button");
+      b.type = "button";
       b.textContent = label;
       b.title = tooltip;
       Object.assign(b.style, {
@@ -1209,14 +1411,24 @@
       body.style.display = minimized ? "none" : "block";
       minBtn.textContent = minimized ? "+" : "−";
       minBtn.title = minimized ? "باز کردن پنل" : "جمع کردن پنل";
+      requestAnimationFrame(() => clampPillToViewport(false));
     });
 
     root.appendChild(topRow);
     root.appendChild(body);
     document.body.appendChild(root);
 
-    pillEls = { statusLine, audioLine, toast };
+    pillEls = { root, statusLine, audioLine, toast };
+    enablePillDragging(root, topRow);
     updatePill();
+
+    // Restore saved position (clamped to current viewport)
+    const savedPos = loadSavedPillPosition();
+    if (savedPos) {
+      requestAnimationFrame(() => {
+        applyPillPosition(root, savedPos.left, savedPos.top, false);
+      });
+    }
   }
 
   // ---------------------------------------------------------------------------

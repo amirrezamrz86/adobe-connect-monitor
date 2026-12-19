@@ -1,0 +1,1054 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>پنل کنترل پایشگر ادوبی کانکت</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --surface-2: #1f2630;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #58a6ff;
+      --green: #3fb950;
+      --green-bg: rgba(63, 185, 80, 0.14);
+      --red: #f85149;
+      --red-bg: rgba(248, 81, 73, 0.14);
+      --amber: #d29922;
+      --amber-bg: rgba(210, 153, 34, 0.16);
+      --radius: 10px;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 14px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: Vazirmatn, Tahoma, "Segoe UI", system-ui, -apple-system, sans-serif;
+      font-size: 14px;
+      line-height: 1.6;
+    }
+
+    .container {
+      max-width: 1060px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+    }
+
+    .header-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .title-wrap h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+    }
+
+    .subtitle {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .actions-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    button {
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 8px 13px;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    button:hover:not(:disabled) {
+      border-color: var(--accent);
+      background: #273140;
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: #1f6feb;
+      border-color: #388bfd;
+      color: #ffffff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: #2f81f7;
+    }
+
+    .btn-success {
+      background: #238636;
+      border-color: #2ea043;
+      color: #ffffff;
+    }
+
+    .btn-success:hover:not(:disabled) {
+      background: #2ea043;
+    }
+
+    .btn-danger {
+      background: #b62324;
+      border-color: #da3633;
+      color: #ffffff;
+    }
+
+    .btn-danger:hover:not(:disabled) {
+      background: #da3633;
+    }
+
+    .btn-small {
+      padding: 6px 10px;
+      font-size: 12px;
+    }
+
+    .status-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+    }
+
+    .stat-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+    }
+
+    .stat-label {
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 3px;
+    }
+
+    .stat-value {
+      font-size: 13px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .badge-green {
+      background: var(--green-bg);
+      color: var(--green);
+      border: 1px solid rgba(63, 185, 80, 0.35);
+    }
+
+    .badge-red {
+      background: var(--red-bg);
+      color: var(--red);
+      border: 1px solid rgba(248, 81, 73, 0.35);
+    }
+
+    .badge-amber {
+      background: var(--amber-bg);
+      color: var(--amber);
+      border: 1px solid rgba(210, 153, 34, 0.35);
+    }
+
+    .badge-muted {
+      background: rgba(139, 148, 158, 0.14);
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+
+    .banner {
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      margin-top: 10px;
+      display: none;
+    }
+
+    .banner.show {
+      display: block;
+    }
+
+    .banner-ok {
+      background: var(--green-bg);
+      border: 1px solid rgba(63, 185, 80, 0.45);
+      color: #7ee787;
+    }
+
+    .banner-err {
+      background: var(--red-bg);
+      border: 1px solid rgba(248, 81, 73, 0.45);
+      color: #ffa198;
+    }
+
+    .banner-warn {
+      background: var(--amber-bg);
+      border: 1px solid rgba(210, 153, 34, 0.45);
+      color: #f0c674;
+    }
+
+    .layout-two {
+      display: grid;
+      grid-template-columns: 1.25fr 0.95fr;
+      gap: 14px;
+      align-items: start;
+    }
+
+    @media (max-width: 860px) {
+      .layout-two {
+        grid-template-columns: 1fr;
+      }
+      body {
+        padding: 10px;
+      }
+    }
+
+    h2 {
+      margin: 0 0 12px 0;
+      font-size: 15px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .section-sep {
+      border: 0;
+      border-top: 1px solid var(--border);
+      margin: 14px 0;
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px 12px;
+    }
+
+    @media (max-width: 560px) {
+      .form-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .field-full {
+      grid-column: 1 / -1;
+    }
+
+    label {
+      font-size: 12px;
+      font-weight: 600;
+      color: #c9d1d9;
+      display: flex;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .env-key {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11px;
+      color: var(--muted);
+      direction: ltr;
+    }
+
+    .input-row {
+      display: flex;
+      gap: 6px;
+      align-items: stretch;
+    }
+
+    input[type="text"],
+    input[type="password"],
+    input[type="number"] {
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 8px 10px;
+      font-family: inherit;
+      font-size: 13px;
+      outline: none;
+    }
+
+    input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(88, 166, 255, 0.2);
+    }
+
+    .ltr {
+      direction: ltr;
+      text-align: left;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+
+    .hint {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .helper-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 6px;
+    }
+
+    .chat-picks {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 8px;
+    }
+
+    .chat-pick-btn {
+      font-size: 12px;
+      padding: 5px 9px;
+      background: var(--bg);
+      border: 1px solid var(--accent);
+      color: var(--text);
+    }
+
+    details {
+      margin-top: 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+
+    summary {
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+      color: #c9d1d9;
+      user-select: none;
+    }
+
+    details[open] summary {
+      margin-bottom: 10px;
+    }
+
+    .save-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 14px;
+    }
+
+    .alerts-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+
+    .alert-item {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-right: 3px solid var(--amber);
+      border-radius: 7px;
+      padding: 8px 10px;
+      font-size: 12px;
+    }
+
+    .alert-item.sev-critical {
+      border-right-color: var(--red);
+    }
+
+    .alert-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-weight: 700;
+      margin-bottom: 3px;
+    }
+
+    .alert-time {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11px;
+      color: var(--muted);
+      direction: ltr;
+    }
+
+    .log-box {
+      background: #090c10;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      height: 310px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-size: 11.5px;
+      line-height: 1.5;
+      color: #c9d1d9;
+      white-space: pre-wrap;
+      word-break: break-word;
+      direction: ltr;
+      text-align: left;
+    }
+
+    .log-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+
+    .checkbox-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--muted);
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <!-- Top Control & Live Status Card -->
+    <div class="card">
+      <div class="header-top">
+        <div class="title-wrap">
+          <h1>پنل کنترل پایشگر ادوبی کانکت</h1>
+          <div class="subtitle">فقط محلی (127.0.0.1) — مدیریت .env، تست تلگرام و کنترل سرور پایش بدون ترمینال</div>
+        </div>
+        <div class="actions-row">
+          <button id="btnStart" class="btn-success">▶️ شروع پایش</button>
+          <button id="btnRestart">🔄 راه‌اندازی مجدد</button>
+          <button id="btnStop" class="btn-danger">⏹️ توقف</button>
+        </div>
+      </div>
+
+      <div class="status-grid">
+        <div class="stat-box">
+          <div class="stat-label">وضعیت سرور پایتون</div>
+          <div class="stat-value" id="statServer"><span class="badge badge-muted">در حال بررسی...</span></div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">اتصال مرورگر (WebSocket)</div>
+          <div class="stat-value" id="statWs"><span class="badge badge-muted">نامشخص</span></div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">شنود صوتی (Gemini)</div>
+          <div class="stat-value" id="statAudio"><span class="badge badge-muted">خاموش</span></div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">آمار جلسه (توکن / هشدار)</div>
+          <div class="stat-value" id="statTokens">0 توکن | 0 هشدار</div>
+        </div>
+      </div>
+
+      <div id="globalBanner" class="banner"></div>
+    </div>
+
+    <!-- Main Two-Column Area -->
+    <div class="layout-two">
+      <!-- Left/Primary Column: .env Configuration Manager -->
+      <div class="card">
+        <h2>
+          <span>⚙️ تنظیمات پروژه (.env)</span>
+          <span id="envBadge" class="badge badge-muted">بارگذاری...</span>
+        </h2>
+
+        <form id="configForm" autocomplete="off">
+          <div class="form-grid">
+            <div class="field field-full">
+              <label for="PROXY_URL">
+                <span>آدرس پروکسی SOCKS5 (برای تلگرام و Gemini)</span>
+                <span class="env-key">PROXY_URL</span>
+              </label>
+              <input id="PROXY_URL" name="PROXY_URL" type="text" class="ltr" placeholder="socks5://127.0.0.1:10808" />
+              <div class="hint">ویندوز (v2rayN) و اندروید (v2rayNG) معمولاً روی <code>socks5://127.0.0.1:10808</code> هستند.</div>
+            </div>
+
+            <div class="field field-full">
+              <label for="TELEGRAM_BOT_TOKEN">
+                <span>توکن ربات تلگرام (از @BotFather)</span>
+                <span class="env-key">TELEGRAM_BOT_TOKEN</span>
+              </label>
+              <div class="input-row">
+                <input id="TELEGRAM_BOT_TOKEN" name="TELEGRAM_BOT_TOKEN" type="password" class="ltr" placeholder="123456789:ABCdef..." />
+                <button type="button" class="btn-small toggle-secret" data-target="TELEGRAM_BOT_TOKEN" title="نمایش/مخفی کردن">👁️</button>
+              </div>
+            </div>
+
+            <div class="field field-full">
+              <label for="TELEGRAM_CHAT_ID">
+                <span>آیدی عددی تلگرام شما</span>
+                <span class="env-key">TELEGRAM_CHAT_ID</span>
+              </label>
+              <input id="TELEGRAM_CHAT_ID" name="TELEGRAM_CHAT_ID" type="text" class="ltr" placeholder="مثلاً 123456789" />
+              <div class="helper-actions">
+                <button type="button" id="btnFindChatId" class="btn-small">🔍 پیدا کردن آیدی عددی تلگرام من</button>
+                <button type="button" id="btnTestTelegram" class="btn-small">🧪 تست اتصال تلگرام</button>
+              </div>
+              <div class="hint">راهنما: ابتدا در تلگرام وارد ربات خود شوید و <code>/start</code> یا یک پیام بفرستید، سپس روی دکمه جستجو کلیک کنید.</div>
+              <div id="tgHelperBanner" class="banner"></div>
+              <div id="chatPicks" class="chat-picks"></div>
+            </div>
+          </div>
+
+          <hr class="section-sep" />
+
+          <div class="form-grid">
+            <div class="field field-full">
+              <label for="GEMINI_API_KEY">
+                <span>کلید API جمنای</span>
+                <span class="env-key">GEMINI_API_KEY</span>
+              </label>
+              <div class="input-row">
+                <input id="GEMINI_API_KEY" name="GEMINI_API_KEY" type="password" class="ltr" placeholder="AIza..." />
+                <button type="button" class="btn-small toggle-secret" data-target="GEMINI_API_KEY" title="نمایش/مخفی کردن">👁️</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="TARGET_NAME_FA">
+                <span>نام و فامیل فارسی شما</span>
+                <span class="env-key">TARGET_NAME_FA</span>
+              </label>
+              <input id="TARGET_NAME_FA" name="TARGET_NAME_FA" type="text" placeholder="نام و نام خانوادگی" />
+            </div>
+
+            <div class="field">
+              <label for="TARGET_NAME_FINGLISH">
+                <span>نام فینگلیش شما</span>
+                <span class="env-key">TARGET_NAME_FINGLISH</span>
+              </label>
+              <input id="TARGET_NAME_FINGLISH" name="TARGET_NAME_FINGLISH" type="text" class="ltr" placeholder="first last" />
+            </div>
+
+            <div class="field">
+              <label for="NEIGHBOR_NAMES_FA">
+                <span>نام نفر قبلی لیست (اختیاری)</span>
+                <span class="env-key">NEIGHBOR_NAMES_FA</span>
+              </label>
+              <input id="NEIGHBOR_NAMES_FA" name="NEIGHBOR_NAMES_FA" type="text" placeholder="جداشده با ویرگول" />
+            </div>
+
+            <div class="field">
+              <label for="EXTRA_PROFESSOR_NAMES">
+                <span>نام استادهای اضافی (اختیاری)</span>
+                <span class="env-key">EXTRA_PROFESSOR_NAMES</span>
+              </label>
+              <input id="EXTRA_PROFESSOR_NAMES" name="EXTRA_PROFESSOR_NAMES" type="text" placeholder="جداشده با ویرگول" />
+            </div>
+          </div>
+
+          <details>
+            <summary>تنظیمات پیشرفته (مدل‌های Gemini، آستانه‌های تشخیص و وب‌سوکت)</summary>
+            <div class="form-grid">
+              <div class="field">
+                <label for="GEMINI_AUDIO_MODEL"><span>مدل اصلی صدا</span><span class="env-key">GEMINI_AUDIO_MODEL</span></label>
+                <input id="GEMINI_AUDIO_MODEL" name="GEMINI_AUDIO_MODEL" type="text" class="ltr" />
+              </div>
+              <div class="field">
+                <label for="GEMINI_AUDIO_FALLBACK_MODEL"><span>مدل جایگزین صدا</span><span class="env-key">GEMINI_AUDIO_FALLBACK_MODEL</span></label>
+                <input id="GEMINI_AUDIO_FALLBACK_MODEL" name="GEMINI_AUDIO_FALLBACK_MODEL" type="text" class="ltr" />
+              </div>
+              <div class="field">
+                <label for="BURST_WINDOW_SEC"><span>پنجره موج چت (ثانیه)</span><span class="env-key">BURST_WINDOW_SEC</span></label>
+                <input id="BURST_WINDOW_SEC" name="BURST_WINDOW_SEC" type="number" class="ltr" />
+              </div>
+              <div class="field">
+                <label for="BURST_THRESHOLD"><span>حداقل نفر برای موج</span><span class="env-key">BURST_THRESHOLD</span></label>
+                <input id="BURST_THRESHOLD" name="BURST_THRESHOLD" type="number" class="ltr" />
+              </div>
+              <div class="field">
+                <label for="COOLDOWN_SEC"><span>کول‌داون هشدار (ثانیه)</span><span class="env-key">COOLDOWN_SEC</span></label>
+                <input id="COOLDOWN_SEC" name="COOLDOWN_SEC" type="number" class="ltr" />
+              </div>
+              <div class="field">
+                <label for="WATCHDOG_TIMEOUT_SEC"><span>تایم‌اوت قطع اتصال (ثانیه)</span><span class="env-key">WATCHDOG_TIMEOUT_SEC</span></label>
+                <input id="WATCHDOG_TIMEOUT_SEC" name="WATCHDOG_TIMEOUT_SEC" type="number" class="ltr" />
+              </div>
+              <div class="field">
+                <label for="AUDIO_ARM_TIMEOUT_MINUTES"><span>خاموشی خودکار صدا (دقیقه)</span><span class="env-key">AUDIO_ARM_TIMEOUT_MINUTES</span></label>
+                <input id="AUDIO_ARM_TIMEOUT_MINUTES" name="AUDIO_ARM_TIMEOUT_MINUTES" type="number" class="ltr" />
+              </div>
+              <div class="field">
+                <label for="WS_PORT"><span>پورت وب‌سوکت محلی</span><span class="env-key">WS_PORT</span></label>
+                <input id="WS_PORT" name="WS_PORT" type="number" class="ltr" />
+              </div>
+              <div class="field field-full">
+                <label for="WS_HOST"><span>آدرس وب‌سوکت محلی</span><span class="env-key">WS_HOST</span></label>
+                <input id="WS_HOST" name="WS_HOST" type="text" class="ltr" />
+              </div>
+            </div>
+          </details>
+
+          <div class="save-bar">
+            <button type="submit" id="btnSave" class="btn-primary">💾 ذخیره تنظیمات (.env)</button>
+            <button type="button" id="btnSaveRestart">💾 ذخیره و راه‌اندازی مجدد</button>
+          </div>
+          <div id="saveBanner" class="banner"></div>
+        </form>
+      </div>
+
+      <!-- Right/Secondary Column: Recent Alerts & Live Logs -->
+      <div style="display:flex; flex-direction:column; gap:14px;">
+        <div class="card">
+          <h2>
+            <span>🔔 هشدارهای اخیر جلسه</span>
+            <span id="roomMeta" class="hint"></span>
+          </h2>
+          <div id="alertsList" class="alerts-list">
+            <div class="hint">هنوز هشداری ثبت نشده است.</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="log-toolbar">
+            <h2 style="margin:0;">📜 لاگ زنده سرور</h2>
+            <div style="display:flex; align-items:center; gap:8px;">
+              <label class="checkbox-label">
+                <input type="checkbox" id="chkAutoScroll" checked />
+                اسکرول خودکار
+              </label>
+              <button type="button" id="btnClearLogs" class="btn-small">پاک‌سازی</button>
+            </div>
+          </div>
+          <div id="logBox" class="log-box">سرور هنوز اجرا نشده است. برای شروع روی «▶️ شروع پایش» کلیک کنید.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const FIELD_KEYS = [
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+        "GEMINI_API_KEY",
+        "GEMINI_AUDIO_MODEL",
+        "GEMINI_AUDIO_FALLBACK_MODEL",
+        "TARGET_NAME_FA",
+        "TARGET_NAME_FINGLISH",
+        "NEIGHBOR_NAMES_FA",
+        "EXTRA_PROFESSOR_NAMES",
+        "PROXY_URL",
+        "WS_HOST",
+        "WS_PORT",
+        "BURST_WINDOW_SEC",
+        "BURST_THRESHOLD",
+        "COOLDOWN_SEC",
+        "WATCHDOG_TIMEOUT_SEC",
+        "AUDIO_ARM_TIMEOUT_MINUTES",
+      ];
+
+      const $ = (id) => document.getElementById(id);
+
+      function showBanner(el, type, text) {
+        el.className = `banner show banner-${type}`;
+        el.textContent = text;
+      }
+
+      function hideBanner(el) {
+        el.className = "banner";
+        el.textContent = "";
+      }
+
+      function makeBadge(cls, text) {
+        const span = document.createElement("span");
+        span.className = `badge ${cls}`;
+        span.textContent = text;
+        return span;
+      }
+
+      function formatUptime(sec) {
+        if (!sec || sec < 1) return "۰ ثانیه";
+        const h = Math.floor(sec / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        const s = sec % 60;
+        if (h > 0) return `${h}س ${m}د`;
+        if (m > 0) return `${m}د ${s}ث`;
+        return `${s}ث`;
+      }
+
+      function readFormValues() {
+        const values = {};
+        for (const key of FIELD_KEYS) {
+          const el = $(key);
+          if (el) values[key] = el.value.trim();
+        }
+        return values;
+      }
+
+      function fillFormValues(values) {
+        for (const key of FIELD_KEYS) {
+          const el = $(key);
+          if (el && typeof values[key] === "string") {
+            el.value = values[key];
+          }
+        }
+      }
+
+      async function apiFetch(url, options = {}) {
+        const resp = await fetch(url, {
+          headers: { "Content-Type": "application/json" },
+          ...options,
+        });
+        return resp.json();
+      }
+
+      async function loadConfig() {
+        try {
+          const data = await apiFetch("/api/config");
+          if (!data.ok) {
+            showBanner($("saveBanner"), "err", data.error || "خطا در خواندن تنظیمات");
+            return;
+          }
+          fillFormValues(data.values || {});
+          const badge = $("envBadge");
+          if (data.env_exists) {
+            badge.className = "badge badge-green";
+            badge.textContent = ".env موجود است";
+          } else {
+            badge.className = "badge badge-amber";
+            badge.textContent = ".env هنوز ساخته نشده";
+          }
+        } catch (err) {
+          showBanner($("saveBanner"), "err", `عدم دسترسی به پنل محلی: ${err.message}`);
+        }
+      }
+
+      async function saveConfig(silent = false) {
+        const values = readFormValues();
+        try {
+          const data = await apiFetch("/api/config", {
+            method: "POST",
+            body: JSON.stringify({ values }),
+          });
+          if (!data.ok) {
+            showBanner($("saveBanner"), "err", data.error || "خطا در ذخیره .env");
+            return false;
+          }
+          $("envBadge").className = "badge badge-green";
+          $("envBadge").textContent = ".env ذخیره شد";
+          if (!silent) {
+            const extra = data.running
+              ? " برای اعمال روی سرور در حال اجرا، دکمه «🔄 راه‌اندازی مجدد» را بزنید."
+              : "";
+            showBanner($("saveBanner"), "ok", `تنظیمات با موفقیت در .env ذخیره شد.${extra}`);
+          }
+          return true;
+        } catch (err) {
+          showBanner($("saveBanner"), "err", `خطا در ارسال تنظیمات: ${err.message}`);
+          return false;
+        }
+      }
+
+      async function controlMonitor(action) {
+        hideBanner($("globalBanner"));
+        $("btnStart").disabled = true;
+        $("btnStop").disabled = true;
+        $("btnRestart").disabled = true;
+        try {
+          const data = await apiFetch(`/api/monitor/${action}`, { method: "POST", body: "{}" });
+          if (!data.ok) {
+            showBanner($("globalBanner"), "err", data.error || "عملیات ناموفق بود.");
+          } else if (action === "start") {
+            showBanner($("globalBanner"), "ok", `سرور پایش اجرا شد (PID: ${data.pid || "-"}).`);
+          } else if (action === "stop") {
+            showBanner($("globalBanner"), "warn", "سرور پایش متوقف شد.");
+          } else if (action === "restart") {
+            showBanner($("globalBanner"), "ok", `سرور پایش با تنظیمات جدید راه‌اندازی مجدد شد (PID: ${data.pid || "-"}).`);
+          }
+        } catch (err) {
+          showBanner($("globalBanner"), "err", `خطای ارتباط با پنل: ${err.message}`);
+        } finally {
+          await pollStatus();
+        }
+      }
+
+      function renderAlerts(alerts) {
+        const box = $("alertsList");
+        box.textContent = "";
+        if (!alerts || alerts.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "hint";
+          empty.textContent = "هنوز هشداری در این جلسه ثبت نشده است.";
+          box.appendChild(empty);
+          return;
+        }
+        for (const a of alerts) {
+          const item = document.createElement("div");
+          item.className = `alert-item ${a.severity === "CRITICAL" ? "sev-critical" : ""}`;
+
+          const head = document.createElement("div");
+          head.className = "alert-head";
+
+          const title = document.createElement("span");
+          title.textContent = a.title || a.category || "هشدار";
+
+          const timeEl = document.createElement("span");
+          timeEl.className = "alert-time";
+          timeEl.textContent = (a.logged_at || "").slice(11, 19);
+
+          head.appendChild(title);
+          head.appendChild(timeEl);
+
+          const ev = document.createElement("div");
+          ev.textContent = a.evidence || "";
+          ev.style.color = "#c9d1d9";
+
+          item.appendChild(head);
+          item.appendChild(ev);
+          box.appendChild(item);
+        }
+      }
+
+      let lastLogDigest = "";
+
+      async function pollStatus() {
+        try {
+          const st = await apiFetch("/api/status");
+          if (!st.ok) return;
+
+          const running = Boolean(st.running);
+          $("btnStart").disabled = running;
+          $("btnStop").disabled = !running;
+          $("btnRestart").disabled = !running;
+
+          const statServer = $("statServer");
+          statServer.textContent = "";
+          if (running) {
+            statServer.appendChild(makeBadge("badge-green", `در حال اجرا (${formatUptime(st.uptime_sec)})`));
+          } else {
+            statServer.appendChild(makeBadge("badge-red", "متوقف"));
+          }
+
+          const statWs = $("statWs");
+          statWs.textContent = "";
+          if (!running) {
+            statWs.appendChild(makeBadge("badge-muted", "سرور خاموش"));
+          } else if (st.ws_connected) {
+            statWs.appendChild(makeBadge("badge-green", "🟢 متصل به کلاس"));
+          } else {
+            statWs.appendChild(makeBadge("badge-amber", "منتظر تب مرورگر"));
+          }
+
+          const statAudio = $("statAudio");
+          statAudio.textContent = "";
+          if (st.audio_armed) {
+            statAudio.appendChild(makeBadge("badge-green", "🎙️ صدا فعال"));
+          } else {
+            statAudio.appendChild(makeBadge("badge-muted", "🔇 صدا خاموش"));
+          }
+
+          const tel = st.telemetry || {};
+          $("statTokens").textContent = `${tel.gemini_tokens || 0} توکن | ${tel.alerts_sent || 0} هشدار`;
+
+          const roomParts = [];
+          if (tel.room_title) roomParts.push(tel.room_title);
+          if (tel.hosts_count) roomParts.push(`میزبان: ${tel.hosts_count}`);
+          if (tel.audio_chunks) roomParts.push(`تیکه صدا: ${tel.audio_chunks}`);
+          $("roomMeta").textContent = roomParts.join(" • ");
+
+          renderAlerts(tel.recent_alerts || []);
+
+          const logs = st.logs || [];
+          const logText = logs.length
+            ? logs.join("\n")
+            : "سرور هنوز لاگی ثبت نکرده است. برای شروع روی «▶️ شروع پایش» کلیک کنید.";
+
+          if (logText !== lastLogDigest) {
+            lastLogDigest = logText;
+            const logBox = $("logBox");
+            logBox.textContent = logText;
+            if ($("chkAutoScroll").checked) {
+              logBox.scrollTop = logBox.scrollHeight;
+            }
+          }
+        } catch (_) {
+          const statServer = $("statServer");
+          statServer.textContent = "";
+          statServer.appendChild(makeBadge("badge-red", "پنل قطع شد"));
+        }
+      }
+
+      // Secret field eye toggles
+      document.querySelectorAll(".toggle-secret").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const input = $(btn.dataset.target);
+          if (!input) return;
+          const hidden = input.type === "password";
+          input.type = hidden ? "text" : "password";
+          btn.textContent = hidden ? "🙈" : "👁️";
+        });
+      });
+
+      // Find Telegram Chat ID helper
+      $("btnFindChatId").addEventListener("click", async () => {
+        const btn = $("btnFindChatId");
+        const banner = $("tgHelperBanner");
+        const picks = $("chatPicks");
+        picks.textContent = "";
+        btn.disabled = true;
+        showBanner(banner, "warn", "در حال بررسی پیام‌های اخیر ربات از طریق پروکسی...");
+
+        try {
+          const res = await apiFetch("/api/telegram/find-chat-id", {
+            method: "POST",
+            body: JSON.stringify({
+              bot_token: $("TELEGRAM_BOT_TOKEN").value.trim(),
+              proxy_url: $("PROXY_URL").value.trim(),
+            }),
+          });
+
+          if (!res.ok) {
+            showBanner(banner, res.needs_message ? "warn" : "err", res.error || "خطا در دریافت آیدی.");
+            return;
+          }
+
+          $("TELEGRAM_CHAT_ID").value = res.selected_chat_id;
+          const saved = await saveConfig(true);
+          const sel = res.selected_chat || {};
+          const who = sel.title ? ` (${sel.title})` : "";
+          const saveMsg = saved ? " و در .env ذخیره شد." : " (روی ذخیره کلیک کنید).";
+          showBanner(
+            banner,
+            "ok",
+            `آیدی عددی پیدا شد: ${res.selected_chat_id}${who}${saveMsg}`
+          );
+
+          if (Array.isArray(res.chats) && res.chats.length > 1) {
+            for (const c of res.chats) {
+              const b = document.createElement("button");
+              b.type = "button";
+              b.className = "chat-pick-btn";
+              b.textContent = `${c.title} (${c.id})`;
+              b.addEventListener("click", async () => {
+                $("TELEGRAM_CHAT_ID").value = c.id;
+                await saveConfig(true);
+                showBanner(banner, "ok", `آیدی ${c.id} (${c.title}) انتخاب و در .env ذخیره شد.`);
+              });
+              picks.appendChild(b);
+            }
+          }
+        } catch (err) {
+          showBanner(banner, "err", `خطای ارتباط با پنل: ${err.message}`);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      // Test Telegram Connection
+      $("btnTestTelegram").addEventListener("click", async () => {
+        const btn = $("btnTestTelegram");
+        const banner = $("tgHelperBanner");
+        btn.disabled = true;
+        showBanner(banner, "warn", "در حال ارسال پیام تست به تلگرام...");
+
+        try {
+          const res = await apiFetch("/api/telegram/test", {
+            method: "POST",
+            body: JSON.stringify({
+              bot_token: $("TELEGRAM_BOT_TOKEN").value.trim(),
+              chat_id: $("TELEGRAM_CHAT_ID").value.trim(),
+              proxy_url: $("PROXY_URL").value.trim(),
+            }),
+          });
+
+          if (!res.ok) {
+            showBanner(banner, "err", res.error || "تست اتصال ناموفق بود.");
+          } else {
+            showBanner(
+              banner,
+              "ok",
+              `اتصال موفق! پیام تست از ربات @${res.bot_username} ارسال شد (${res.latency_ms}ms).`
+            );
+          }
+        } catch (err) {
+          showBanner(banner, "err", `خطای ارتباط با پنل: ${err.message}`);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      $("configForm").addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        await saveConfig(false);
+      });
+
+      $("btnSaveRestart").addEventListener("click", async () => {
+        const ok = await saveConfig(true);
+        if (ok) {
+          await controlMonitor("restart");
+        }
+      });
+
+      $("btnStart").addEventListener("click", () => controlMonitor("start"));
+      $("btnStop").addEventListener("click", () => controlMonitor("stop"));
+      $("btnRestart").addEventListener("click", () => controlMonitor("restart"));
+      $("btnClearLogs").addEventListener("click", async () => {
+        await apiFetch("/api/monitor/clear-logs", { method: "POST", body: "{}" });
+        lastLogDigest = "";
+        $("logBox").textContent = "لاگ نمایشگر پاک شد.";
+      });
+
+      loadConfig();
+      pollStatus();
+      setInterval(pollStatus, 2000);
+    })();
+  </script>
+</body>
+</html>
