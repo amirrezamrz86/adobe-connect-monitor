@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Adobe Connect Attendance Monitor (Phase 3 — Read-Only DOM + Strategy C Audio)
 // @namespace    adobe-connect-monitor-phase3
-// @version      0.3.3
-// @description  پایشگر فقط-خواندنی ادوبی کانکت (چت، نظرسنجی، چت خصوصی، میکروفون و صدای هوشمند استراتژی C شامل AudioWorklet) با پنل شناور قابل جابه‌جایی برای اندروید و ویندوز.
+// @version      0.3.4
+// @description  پایشگر فقط-خواندنی ادوبی کانکت (چت، نظرسنجی، چت خصوصی، میکروفون، صدای هوشمند استراتژی C و شنود زنده درخواستی بدون مصرف توکن) با پنل شناور قابل جابه‌جایی.
 // @match        https://webinar3.um.ac.ir/common/meetinghtml/*
 // @match        *://*.um.ac.ir/common/meetinghtml/*
 // @match        *://*.adobeconnect.com/common/meetinghtml/*
@@ -35,6 +35,10 @@
   const MAX_CHUNK_SAMPLES = Math.floor(TARGET_SR * 4.5); // 4.5s hard ceiling
   const OVERLAP_SAMPLES = Math.floor(TARGET_SR * 0.7);   // 0.7s trailing overlap
   const PREROLL_SAMPLES = Math.floor(TARGET_SR * 0.25);  // 0.25s leading pre-roll
+
+  // On-demand live clip constants (0 Gemini tokens)
+  const MIN_LIVE_CLIP_SEC = 5;
+  const MAX_LIVE_CLIP_SEC = 20;
 
   // Verified um.ac.ir Adobe Connect CSS-module selectors
   const SEL_CHAT_ROW = '[class*="chatIndividualMessage--"]';
@@ -95,12 +99,15 @@
   let activeAudioSourceId = null;
   const sourceLastRms = new Map();
 
-  // Speech gate buffers
+  // Speech gate buffers (Strategy C armed monitoring)
   let speechActive = false;
   let silenceStartMs = 0;
   let speechChunks = [];
   let speechSampleCount = 0;
   let preRollBuffer = new Int16Array(0);
+
+  // On-demand live listen capture buffer (bypasses audioArmed & RMS silence gate)
+  let liveCapture = null;
 
   const serverStats = {
     state: "IDLE",
@@ -137,6 +144,14 @@
     silenceStartMs = 0;
     speechChunks = [];
     speechSampleCount = 0;
+  }
+
+  function cancelLiveCaptureSilent() {
+    if (!liveCapture) return;
+    if (liveCapture.timerId !== null) {
+      clearTimeout(liveCapture.timerId);
+    }
+    liveCapture = null;
   }
 
   function concatInt16(arrays, totalLen) {
@@ -210,6 +225,121 @@
       binary += String.fromCharCode.apply(null, slice);
     }
     return btoa(binary);
+  }
+
+  function finishLiveClipCapture(fromTimeout) {
+    if (!liveCapture) return;
+    const cap = liveCapture;
+    liveCapture = null;
+    if (cap.timerId !== null) {
+      clearTimeout(cap.timerId);
+      cap.timerId = null;
+    }
+
+    if (cap.sampleCount < Math.floor(TARGET_SR * 0.5)) {
+      const ctxState = getEffectiveAudioCtxState();
+      const msg =
+        ctxState !== "running"
+          ? "⚠️ قفل صدای مرورگر بسته است؛ یک‌بار دکمه «🔓 باز کردن قفل صدا» را در صفحه کلاس بزنید."
+          : "⚠️ هیچ داده صوتی در این بازه از صفحه کلاس دریافت نشد (احتمالاً جریان صدای کلاس متوقف یا قفل است).";
+      sendEvent("live_clip_error", {
+        request_id: cap.requestId,
+        code: ctxState !== "running" ? "audio_locked" : "no_audio_frames",
+        message: msg,
+      });
+      showToast("ضبط زنده ناموفق بود");
+      updatePill();
+      return;
+    }
+
+    const merged = concatInt16(cap.chunks, cap.sampleCount);
+    const actualDur = Number((merged.length / TARGET_SR).toFixed(2));
+    const wavB64 = encodeWavBase64(merged, TARGET_SR);
+
+    const sent = sendEvent("live_clip_audio", {
+      request_id: cap.requestId,
+      mime_type: "audio/wav",
+      sample_rate: TARGET_SR,
+      duration_sec: actualDur,
+      peak_rms: Number(cap.peakRms.toFixed(4)),
+      partial: Boolean(fromTimeout),
+      data_b64: wavB64,
+    });
+    showToast(sent ? `✅ صدای زنده (${actualDur} ثانیه) به تلگرام ارسال شد` : "❌ خطا در ارسال صدای زنده");
+    updatePill();
+  }
+
+  async function startLiveClipCapture(requestId, durationSec) {
+    const reqId = String(requestId || "");
+    const dur = Math.max(MIN_LIVE_CLIP_SEC, Math.min(MAX_LIVE_CLIP_SEC, Math.round(Number(durationSec) || 10)));
+
+    if (liveCapture) {
+      sendEvent("live_clip_error", {
+        request_id: reqId,
+        code: "busy",
+        message: "⏳ یک ضبط زنده هم‌اکنون در حال انجام است؛ لطفاً چند ثانیه صبر کنید.",
+      });
+      return;
+    }
+
+    // Opportunistic rescan in case tracks attached lazily
+    for (const pc of trackedPCs) scanPeerReceivers(pc);
+    scanMediaElements();
+
+    if (getTotalTrackCount() === 0) {
+      sendEvent("live_clip_error", {
+        request_id: reqId,
+        code: "no_tracks",
+        message:
+          "⚠️ هیچ کانال صوتی فعالی در صفحه کلاس شناسایی نشد (ترک: 0). مطمئن شوید صدای کلاس وصل است یا یک‌بار دکمه «🔄 بروزرسانی» را در صفحه کلاس بزنید.",
+      });
+      return;
+    }
+
+    if (getEffectiveAudioCtxState() !== "running") {
+      try {
+        const resumes = [];
+        for (const ctx of externalAudioCtxs) {
+          if (ctx && ctx.state === "suspended") resumes.push(ctx.resume().catch(() => {}));
+        }
+        if (audioCtx && audioCtx.state === "suspended") {
+          resumes.push(audioCtx.resume().catch(() => {}));
+        }
+        if (resumes.length > 0) {
+          await Promise.race([
+            Promise.all(resumes),
+            new Promise((resolve) => setTimeout(resolve, 180)),
+          ]);
+        }
+      } catch (_) {}
+    }
+
+    if (getEffectiveAudioCtxState() !== "running") {
+      sendEvent("live_clip_error", {
+        request_id: reqId,
+        code: "audio_locked",
+        message: "⚠️ قفل صدای مرورگر بسته است؛ یک‌بار دکمه «🔓 باز کردن قفل صدا» را در صفحه کلاس بزنید.",
+      });
+      return;
+    }
+
+    liveCapture = {
+      requestId: reqId,
+      durationSec: dur,
+      targetSamples: dur * TARGET_SR,
+      chunks: [],
+      sampleCount: 0,
+      peakRms: 0,
+      startedAt: Date.now(),
+      timerId: null,
+    };
+
+    liveCapture.timerId = setTimeout(() => {
+      finishLiveClipCapture(true);
+    }, dur * 1000 + 2000);
+
+    showToast(`🔴 در حال ضبط زنده (${dur} ثانیه)...`);
+    updatePill();
   }
 
   function flushSpeechChunk(keepOverlap) {
@@ -287,13 +417,30 @@
     const rms = typeof precomputedRms === "number" ? precomputedRms : computeRms(float32Samples);
     currentRms = Number(rms.toFixed(4));
 
+    let cachedPcm16 = null;
+
+    // On-demand live capture: runs even while DISARMED and bypasses RMS silence gate
+    if (liveCapture) {
+      cachedPcm16 = downsampleTo16kInt16(float32Samples, inputRate);
+      if (cachedPcm16.length > 0) {
+        if (rms > liveCapture.peakRms) liveCapture.peakRms = rms;
+        const remaining = liveCapture.targetSamples - liveCapture.sampleCount;
+        const piece = cachedPcm16.length > remaining ? cachedPcm16.subarray(0, remaining) : cachedPcm16;
+        liveCapture.chunks.push(piece);
+        liveCapture.sampleCount += piece.length;
+        if (liveCapture.sampleCount >= liveCapture.targetSamples) {
+          finishLiveClipCapture(false);
+        }
+      }
+    }
+
     // Strategy C hard gate: zero encoding and zero WS traffic while disarmed
     if (!serverStats.audioArmed) {
       if (speechActive || speechSampleCount > 0) resetSpeechGate();
       return;
     }
 
-    const pcm16 = downsampleTo16kInt16(float32Samples, inputRate);
+    const pcm16 = cachedPcm16 || downsampleTo16kInt16(float32Samples, inputRate);
     if (!pcm16.length) return;
 
     const now = Date.now();
@@ -669,6 +816,8 @@
             }
           }
           updatePill();
+        } else if (msg.type === "capture_live_clip") {
+          startLiveClipCapture(msg.request_id, msg.duration_sec);
         } else if (msg.type === "dom_dump_saved") {
           showToast(`ذخیره شد: ${msg.path}`);
         }
@@ -679,6 +828,7 @@
       wsConnected = false;
       serverStats.audioArmed = false;
       resetSpeechGate();
+      cancelLiveCaptureSilent();
       updatePill();
       scheduleReconnect();
     });
@@ -1020,6 +1170,7 @@
         audioCtxState: getEffectiveAudioCtxState(),
         currentRms,
         armed: serverStats.audioArmed,
+        liveCaptureActive: Boolean(liveCapture),
       },
       chatPodHtml: snip(chatPod, 8000),
       attendeePodHtml: snip(attendeePod, 4000),
@@ -1123,7 +1274,6 @@
     );
 
     handle.addEventListener("pointerdown", (ev) => {
-      // Never start dragging from any button (collapse toggle, action buttons, etc.)
       if (ev.target && ev.target.closest && ev.target.closest("button")) return;
       if (ev.pointerType === "mouse" && ev.button !== 0) return;
 
@@ -1212,10 +1362,23 @@
     const rawCtxState = getEffectiveAudioCtxState();
     const ctxFa = AUDIO_CTX_LABELS_FA[rawCtxState] || rawCtxState;
 
+    const recPrefix = liveCapture ? "🔴 ضبط | " : "";
     pillEls.statusLine.textContent =
-      `${connBadge} | ${stateFa} | میزبان: ${serverStats.hostsCount} | هشدار: ${serverStats.alertsSent}`;
-    pillEls.audioLine.textContent =
-      `${armTag} | ترک: ${getTotalTrackCount()} | \u200ERMS: ${currentRms.toFixed(3)}\u200E (${ctxFa}) | توکن: ${serverStats.geminiTotalTokens}`;
+      `${recPrefix}${connBadge} | ${stateFa} | میزبان: ${serverStats.hostsCount} | هشدار: ${serverStats.alertsSent}`;
+
+    if (liveCapture) {
+      const elapsed = Math.min(
+        liveCapture.durationSec,
+        Math.max(1, Math.ceil((Date.now() - liveCapture.startedAt) / 1000))
+      );
+      pillEls.audioLine.style.color = "#f85149";
+      pillEls.audioLine.textContent =
+        `🔴 ضبط زنده (${elapsed}/${liveCapture.durationSec} ثانیه) | ترک: ${getTotalTrackCount()} | \u200ERMS: ${currentRms.toFixed(3)}\u200E`;
+    } else {
+      pillEls.audioLine.style.color = "#8b949e";
+      pillEls.audioLine.textContent =
+        `${armTag} | ترک: ${getTotalTrackCount()} | \u200ERMS: ${currentRms.toFixed(3)}\u200E (${ctxFa}) | توکن: ${serverStats.geminiTotalTokens}`;
+    }
 
     if (pillHasCustomPos && !pillIsDragging) {
       clampPillToViewport(false);

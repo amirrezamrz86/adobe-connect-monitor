@@ -5,7 +5,7 @@
 * **Python 3.11+** installed and added to `PATH`.
 * **Chrome, Edge, or Firefox** with the **Tampermonkey** browser extension installed.
 * **v2ray client** (e.g., v2rayN) configured with a working server and local SOCKS5 port `127.0.0.1:10808`.
-* **Credentials ready:** Telegram Bot Token (from `@BotFather`), your numeric Telegram Chat ID (from `@userinfobot`), and a Gemini API Key.
+* **Credentials ready:** Telegram Bot Token (from `@BotFather`) and a Gemini API Key. *(You do not need `@userinfobot`—the Control Panel detects your numeric Telegram Chat ID automatically.)*
 
 ---
 
@@ -15,62 +15,51 @@
 2. Set **System Proxy = OFF** and **TUN Mode = OFF**.
    * *Why:* Your browser connects to the university Adobe Connect server directly with your local IP, while the Python backend routes only Gemini and Telegram API traffic through `socks5://127.0.0.1:10808`.
 
-## Step 2: Set Up the Python Environment
+## Step 2: Launch the Control Panel (One-Click)
 
-Open PowerShell in your project directory:
+1. Open your project folder (`D:\Gem-proj\adobe-connect-monitor\`) and double-click **`start_panel.bat`**.
+   * On the first run, `start_panel.bat` automatically creates `.venv`, installs `requirements.txt` (falling back to your local SOCKS5 proxy if needed), and opens **`http://127.0.0.1:8766`** in your browser.
+2. *(Optional Desktop Shortcut)* Right-click `start_panel.bat` → **Show more options** → **Send to → Desktop (create shortcut)** and rename it to **AC Monitor Panel**.
+
+## Step 3: Configure `.env` in the Control Panel
+
+In **`http://127.0.0.1:8766`**:
+
+1. Verify **`PROXY_URL`** is `socks5://127.0.0.1:10808`.
+2. Paste your **`TELEGRAM_BOT_TOKEN`**, **`GEMINI_API_KEY`**, and your Persian/Finglish name fields (`TARGET_NAME_FA`, `TARGET_NAME_FINGLISH`).
+3. To auto-fill **`TELEGRAM_CHAT_ID`**:
+   * Open your bot in Telegram and send `/start` (make sure no other instance of the monitor is running on Windows or Android).
+   * Click **`🔍 پیدا کردن آیدی عددی تلگرام من`** in the Control Panel—it detects your numeric ID and saves it to `.env`.
+4. Click **`🧪 تست اتصال تلگرام`** to confirm you receive the Persian test message, then click **`💾 ذخیره تنظیمات (.env)`**.
+
+## Step 4: Install / Update the Browser Userscript (`v0.3.4`)
+
+1. Open the **Tampermonkey** dashboard in your browser and create (or edit) **Adobe Connect Attendance Monitor**.
+2. Paste the full contents of `userscript/ac_monitor.user.js` (**`v0.3.4`**) and press `Ctrl+S`.
+3. Confirm only one copy of the script is installed and its toggle is **ON**.
+
+## Step 5: Start Monitoring & Verify
+
+1. In the Control Panel (`http://127.0.0.1:8766`), click **`▶️ شروع پایش`**.
+   * Confirm the status badge turns **`در حال اجرا`** and the live log box prints `Telegram connected` and `Starting WebSocket server on ws://127.0.0.1:8765`.
+2. Open your Adobe Connect class tab (or press `F5` to refresh if it was already open).
+3. Check the floating pill:
+   * Status shows **`🟢 متصل | آماده‌باش | میزبان: 1+`**.
+   * Grab the **`⠿`** header bar to drag the pill anywhere (position is saved automatically; double-click the header to reset to top-right).
+   * When the professor speaks, **`ترک`** is `1+` and **`RMS`** moves above `0.000`. If it shows `(قفل)`, click **`🔓 باز کردن قفل صدا`** once.
+4. Test in Telegram:
+   * Send `/status` to see live health and token stats.
+   * Tap **`🎧 شنیدن صدای کلاس (۱۰ ثانیه)`** (or send `/listen 15`) to hear live class audio right now with **0 Gemini tokens**.
+   * Use `/arm` to enable Gemini verbal roll-call detection and `/disarm` to turn it off.
+
+---
+
+## Optional: Running Unit Tests (PowerShell)
 
 ```powershell
 cd D:\Gem-proj\adobe-connect-monitor
-python -m venv .venv
-```
-
-Allow local PowerShell activation scripts once (if you get an `UnauthorizedAccess` error):
-
-```powershell
-Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
-```
-
-Activate the virtual environment and install dependencies:
-
-```powershell
 .\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+pytest -v
 ```
 
-*(If `pip` cannot reach PyPI without your proxy, run `python -m pip install --proxy socks5://127.0.0.1:10808 -r requirements.txt`.)*
-
-## Step 3: Create and Fill `.env`
-
-```powershell
-Copy-Item .env.example .env
-notepad .env
-```
-
-Fill in your credentials (no quotes around values), keep `PROXY_URL=socks5://127.0.0.1:10808`, save (`Ctrl+S`), and close Notepad. Confirm the file is named `.env` (not `.env.txt`) via:
-
-```powershell
-Get-ChildItem -Force .env*
-```
-
-## Step 4: Install the Browser Userscript
-
-1. Open the **Tampermonkey** dashboard in your browser and click **+** (Create a new script).
-2. Copy the full contents of `userscript/ac_monitor.user.js` (`v0.3.2`) into the editor and press `Ctrl+S`.
-3. Confirm the script toggle is **ON**.
-
-## Step 5: Start & Verify
-
-1. Run the test suite once (optional) and start the backend:
-
-   ```powershell
-   pytest -v
-   python -m src.main
-   ```
-
-   Confirm the terminal logs `Telegram connected` and `server listening on 127.0.0.1:8765`.
-2. Open your Adobe Connect class tab (or press `F5` to refresh if it was already open).
-3. Check the floating pill in the top-right corner:
-   * Status shows **`🟢 متصل | آماده‌باش | میزبان: 1+`**.
-   * When the professor speaks, **`ترک`** is `1` (or higher) and **`RMS`** moves above `0.000`.
-   * If the pill shows `(قفل)` (`suspended`), click **`🔓 باز کردن قفل صدا`** once.
-4. Send `/status` to your Telegram bot to verify end-to-end alerts. Use `/arm` to enable Gemini audio listening and `/disarm` to turn it off.
+All **33** offline tests should pass.

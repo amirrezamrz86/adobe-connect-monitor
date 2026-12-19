@@ -95,6 +95,7 @@ async def run_app() -> int:
         audio_analyzer=audio_analyzer,
     )
     telegram.set_state_change_callback(server.broadcast_status)
+    telegram.set_live_clip_callback(server.request_live_clip)
 
     tg_ok = await telegram.start()
     if not tg_ok:
