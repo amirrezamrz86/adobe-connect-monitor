@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Adobe Connect Attendance Monitor (Phase 3 — Read-Only DOM + Strategy C Audio)
 // @namespace    adobe-connect-monitor-phase3
-// @version      0.3.1
-// @description  پایشگر فقط-خواندنی ادوبی کانکت (چت، نظرسنجی، چت خصوصی، میکروفون و صدای هوشمند استراتژی C) با رابط کاربری فارسی برای اندروید و ویندوز.
+// @version      0.3.2
+// @description  پایشگر فقط-خواندنی ادوبی کانکت (چت، نظرسنجی، چت خصوصی، میکروفون و صدای هوشمند استراتژی C شامل AudioWorklet) با رابط کاربری فارسی برای اندروید و ویندوز.
 // @match        https://webinar3.um.ac.ir/common/meetinghtml/*
 // @match        *://*.um.ac.ir/common/meetinghtml/*
 // @match        *://*.adobeconnect.com/common/meetinghtml/*
@@ -72,10 +72,20 @@
   // Audio capture state (Read-only — NEVER mutes or alters user playback)
   const trackedPCs = new Set();
   const hookedTrackIds = new Set();
+  const externalAudioCtxs = new Set();
+  const webAudioTaps = new Map(); // AudioContext -> tap object
+  let webAudioTapCount = 0;
+  let origAudioConnect = null;
+
   let audioCtx = null;
   let audioMixNode = null;
   let audioProcessorReady = false;
+  let ownProcessorNode = null;
   let currentRms = 0;
+
+  // Multi-source audio router (prevents silent contexts from interleaving zeros)
+  let activeAudioSourceId = null;
+  const sourceLastRms = new Map();
 
   // Speech gate buffers
   let speechActive = false;
@@ -96,8 +106,23 @@
 
   let pillEls = null;
 
+  function getTotalTrackCount() {
+    return hookedTrackIds.size + webAudioTapCount;
+  }
+
+  function getEffectiveAudioCtxState() {
+    for (const ctx of externalAudioCtxs) {
+      if (ctx && ctx.state === "running") return "running";
+    }
+    if (audioCtx && audioCtx.state === "running") return "running";
+    for (const ctx of externalAudioCtxs) {
+      if (ctx && ctx.state) return ctx.state;
+    }
+    return audioCtx ? audioCtx.state : "idle";
+  }
+
   // ---------------------------------------------------------------------------
-  // 0. WebRTC & Media Audio Hook (Installed immediately at document-start)
+  // 0. WebAudio (AudioWorklet), WebRTC & Media Audio Hooks (at document-start)
   // ---------------------------------------------------------------------------
   function resetSpeechGate() {
     speechActive = false;
@@ -210,15 +235,48 @@
     }
   }
 
-  function ingestAudioFrame(float32Samples, inputRate) {
-    if (!float32Samples || !float32Samples.length) return;
-
+  function computeRms(float32Samples) {
     let sumSq = 0;
     for (let i = 0; i < float32Samples.length; i += 1) {
       const v = float32Samples[i];
       sumSq += v * v;
     }
-    const rms = Math.sqrt(sumSq / float32Samples.length);
+    return Math.sqrt(sumSq / float32Samples.length);
+  }
+
+  function routeAudioFrame(sourceId, float32Samples, inputRate) {
+    if (!float32Samples || !float32Samples.length) return;
+    const rms = computeRms(float32Samples);
+    const now = Date.now();
+    sourceLastRms.set(sourceId, { rms, ts: now });
+
+    const currentInfo = activeAudioSourceId ? sourceLastRms.get(activeAudioSourceId) : null;
+    const currentStale = !currentInfo || now - currentInfo.ts > 600;
+    const currentSilent = !currentInfo || currentInfo.rms < 0.001;
+
+    if (
+      !activeAudioSourceId ||
+      activeAudioSourceId === sourceId ||
+      currentStale ||
+      (rms >= RMS_SPEECH_THRESHOLD && (currentSilent || rms > currentInfo.rms * 1.5))
+    ) {
+      if (activeAudioSourceId !== sourceId) {
+        if (speechActive && speechSampleCount >= MIN_CHUNK_SAMPLES) {
+          flushSpeechChunk(false);
+        } else {
+          resetSpeechGate();
+        }
+        preRollBuffer = new Int16Array(0);
+        activeAudioSourceId = sourceId;
+      }
+      ingestAudioFrame(float32Samples, inputRate, rms);
+    }
+  }
+
+  function ingestAudioFrame(float32Samples, inputRate, precomputedRms) {
+    if (!float32Samples || !float32Samples.length) return;
+
+    const rms = typeof precomputedRms === "number" ? precomputedRms : computeRms(float32Samples);
     currentRms = Number(rms.toFixed(4));
 
     // Strategy C hard gate: zero encoding and zero WS traffic while disarmed
@@ -265,25 +323,15 @@
     }
   }
 
-  async function initAudioPipeline() {
-    if (audioProcessorReady) return audioCtx;
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx) return null;
-
-    if (!audioCtx) {
-      audioCtx = new AudioCtx();
-      audioCtx.onstatechange = () => updatePill();
-    }
-    if (!audioMixNode) {
-      audioMixNode = audioCtx.createGain();
-      audioMixNode.gain.value = 1.0;
-    }
-
-    const silentSink = audioCtx.createGain();
+  async function attachTapProcessor(ctx, mixNode, sourceId, holderObj) {
+    const connectFn = origAudioConnect || AudioNode.prototype.connect;
+    const silentSink = ctx.createGain();
+    silentSink.__acOwnNode = true;
     silentSink.gain.value = 0.0;
-    silentSink.connect(audioCtx.destination);
+    connectFn.call(silentSink, ctx.destination);
+    if (holderObj) holderObj.silentSink = silentSink;
 
-    if (audioCtx.audioWorklet) {
+    if (ctx.audioWorklet) {
       try {
         const workletSrc = `
           class AcRmsTapProcessor extends AudioWorkletProcessor {
@@ -305,36 +353,162 @@
               return true;
             }
           }
-          registerProcessor("ac-rms-tap", AcRmsTapProcessor);
+          try { registerProcessor("ac-rms-tap", AcRmsTapProcessor); } catch (_) {}
         `;
         const blobUrl = URL.createObjectURL(new Blob([workletSrc], { type: "application/javascript" }));
-        await audioCtx.audioWorklet.addModule(blobUrl);
+        await ctx.audioWorklet.addModule(blobUrl);
         URL.revokeObjectURL(blobUrl);
 
-        const workletNode = new AudioWorkletNode(audioCtx, "ac-rms-tap");
+        if (ctx.state === "closed") return null;
+
+        const workletNode = new AudioWorkletNode(ctx, "ac-rms-tap", {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          channelCount: 1,
+          channelCountMode: "explicit",
+        });
+        workletNode.__acOwnNode = true;
         workletNode.port.onmessage = (ev) => {
           if (ev.data && ev.data.length) {
-            ingestAudioFrame(ev.data, audioCtx.sampleRate);
+            routeAudioFrame(sourceId, ev.data, ctx.sampleRate);
           }
         };
-        audioMixNode.connect(workletNode);
-        workletNode.connect(silentSink);
-        audioProcessorReady = true;
-        return audioCtx;
+        connectFn.call(mixNode, workletNode);
+        connectFn.call(workletNode, silentSink);
+        if (holderObj) holderObj.processorNode = workletNode;
+        console.info(`[AC-Monitor] AudioWorklet tap active on ${sourceId} (${ctx.sampleRate}Hz)`);
+        return workletNode;
       } catch (err) {
-        console.info("[AC-Monitor] AudioWorklet blocked by CSP, using ScriptProcessor fallback:", err.message);
+        console.info(`[AC-Monitor] AudioWorklet unavailable on ${sourceId}, using ScriptProcessor fallback:`, err.message);
       }
     }
 
-    if (typeof audioCtx.createScriptProcessor === "function") {
-      const sp = audioCtx.createScriptProcessor(4096, 1, 1);
+    if (ctx.state !== "closed" && typeof ctx.createScriptProcessor === "function") {
+      const sp = ctx.createScriptProcessor(4096, 1, 1);
+      sp.__acOwnNode = true;
       sp.onaudioprocess = (ev) => {
         const ch = ev.inputBuffer.getChannelData(0);
-        ingestAudioFrame(ch, audioCtx.sampleRate);
+        routeAudioFrame(sourceId, ch, ctx.sampleRate);
       };
-      audioMixNode.connect(sp);
-      sp.connect(silentSink);
+      connectFn.call(mixNode, sp);
+      connectFn.call(sp, silentSink);
+      if (holderObj) holderObj.processorNode = sp;
+      console.info(`[AC-Monitor] ScriptProcessor tap active on ${sourceId} (${ctx.sampleRate}Hz)`);
+      return sp;
+    }
+    return null;
+  }
+
+  function getOrCreateWebAudioTap(ctx) {
+    let tap = webAudioTaps.get(ctx);
+    if (tap) return tap;
+
+    const id = `webaudio-${webAudioTaps.size + 1}`;
+    const mixNode = ctx.createGain();
+    mixNode.__acOwnNode = true;
+    mixNode.gain.value = 1.0;
+    mixNode.channelCount = 1;
+    mixNode.channelCountMode = "explicit";
+
+    tap = {
+      id,
+      ctx,
+      mixNode,
+      processorNode: null,
+      silentSink: null,
+      tappedNodes: new WeakSet(),
+    };
+    webAudioTaps.set(ctx, tap);
+    externalAudioCtxs.add(ctx);
+
+    try {
+      ctx.addEventListener("statechange", () => updatePill());
+    } catch (_) {}
+
+    attachTapProcessor(ctx, mixNode, id, tap).catch((err) => {
+      console.warn(`[AC-Monitor] Failed to attach WebAudio tap on ${id}:`, err);
+    });
+
+    return tap;
+  }
+
+  function tapWebAudioNode(ctx, node, outputIndex) {
+    const tap = getOrCreateWebAudioTap(ctx);
+    const connectFn = origAudioConnect || node.connect;
+    if (typeof outputIndex === "number") {
+      connectFn.call(node, tap.mixNode, outputIndex);
+    } else {
+      connectFn.call(node, tap.mixNode);
+    }
+
+    if (!tap.tappedNodes.has(node)) {
+      tap.tappedNodes.add(node);
+      webAudioTapCount += 1;
+      console.info(`[AC-Monitor] Tapped WebAudio output node #${webAudioTapCount} on ${tap.id}`);
+      updatePill();
+    }
+  }
+
+  function installWebAudioHook() {
+    const AudioNodeCtor = window.AudioNode;
+    if (!AudioNodeCtor || !AudioNodeCtor.prototype || !AudioNodeCtor.prototype.connect) return;
+    if (AudioNodeCtor.prototype.connect.__acP3Hooked) return;
+
+    origAudioConnect = AudioNodeCtor.prototype.connect;
+
+    function wrappedConnect(dest, outputIndex) {
+      const result = origAudioConnect.apply(this, arguments);
+      try {
+        const ctx = this && this.context;
+        const isOffline =
+          typeof window.OfflineAudioContext !== "undefined" &&
+          ctx instanceof window.OfflineAudioContext;
+
+        if (
+          ctx &&
+          !isOffline &&
+          !ctx.__acOwnCtx &&
+          !this.__acOwnNode &&
+          dest &&
+          dest === ctx.destination
+        ) {
+          tapWebAudioNode(ctx, this, outputIndex);
+        }
+      } catch (err) {
+        console.warn("[AC-Monitor] WebAudio connect hook warning:", err);
+      }
+      return result;
+    }
+
+    wrappedConnect.__acP3Hooked = true;
+    try {
+      AudioNodeCtor.prototype.connect = wrappedConnect;
+    } catch (_) {}
+  }
+
+  async function initAudioPipeline(startProcessor = true) {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+
+    if (!audioCtx) {
+      audioCtx = new AudioCtx();
+      audioCtx.__acOwnCtx = true;
+      audioCtx.onstatechange = () => updatePill();
+    }
+    if (!audioMixNode) {
+      audioMixNode = audioCtx.createGain();
+      audioMixNode.__acOwnNode = true;
+      audioMixNode.gain.value = 1.0;
+      audioMixNode.channelCount = 1;
+      audioMixNode.channelCountMode = "explicit";
+    }
+
+    if (startProcessor && !audioProcessorReady) {
       audioProcessorReady = true;
+      const holder = { processorNode: null, silentSink: null };
+      const proc = await attachTapProcessor(audioCtx, audioMixNode, "webrtc", holder);
+      ownProcessorNode = proc;
+      if (!proc) audioProcessorReady = false;
     }
     return audioCtx;
   }
@@ -343,12 +517,14 @@
     if (!track || track.kind !== "audio" || hookedTrackIds.has(track.id)) return;
     hookedTrackIds.add(track.id);
 
-    initAudioPipeline()
+    initAudioPipeline(true)
       .then((ctx) => {
         if (!ctx || !audioMixNode) return;
         const stream = new MediaStream([track]);
         const src = ctx.createMediaStreamSource(stream);
-        src.connect(audioMixNode);
+        src.__acOwnNode = true;
+        const connectFn = origAudioConnect || src.connect;
+        connectFn.call(src, audioMixNode);
         updatePill();
       })
       .catch((err) => console.warn("[AC-Monitor] Failed to attach audio track:", err));
@@ -423,7 +599,8 @@
     } catch (_) {}
   }
 
-  // Install WebRTC hook immediately at document-start
+  // Install WebAudio + WebRTC hooks immediately at document-start
+  installWebAudioHook();
   installWebRTCHook();
 
   // ---------------------------------------------------------------------------
@@ -476,6 +653,9 @@
           if (!serverStats.audioArmed && wasArmed) {
             resetSpeechGate();
           } else if (serverStats.audioArmed && !wasArmed) {
+            for (const ctx of externalAudioCtxs) {
+              if (ctx && ctx.state === "suspended") ctx.resume().catch(() => {});
+            }
             if (audioCtx && audioCtx.state === "suspended") {
               audioCtx.resume().catch(() => {});
             }
@@ -824,8 +1004,12 @@
       url: `${location.origin}${location.pathname}`,
       audio: {
         pcCount: trackedPCs.size,
-        trackCount: hookedTrackIds.size,
-        audioCtxState: audioCtx ? audioCtx.state : "not_created",
+        webrtcTrackCount: hookedTrackIds.size,
+        webAudioCtxCount: externalAudioCtxs.size,
+        webAudioNodeCount: webAudioTapCount,
+        totalTrackCount: getTotalTrackCount(),
+        activeAudioSourceId,
+        audioCtxState: getEffectiveAudioCtxState(),
         currentRms,
         armed: serverStats.audioArmed,
       },
@@ -854,13 +1038,13 @@
     const armTag = serverStats.audioArmed
       ? `🎙️ صدا فعال (${Math.max(1, Math.ceil(serverStats.audioRemainingSec / 60))} دقیقه)`
       : "🔇 صدا خاموش";
-    const rawCtxState = audioCtx ? audioCtx.state : "idle";
+    const rawCtxState = getEffectiveAudioCtxState();
     const ctxFa = AUDIO_CTX_LABELS_FA[rawCtxState] || rawCtxState;
 
     pillEls.statusLine.textContent =
       `${connBadge} | ${stateFa} | میزبان: ${serverStats.hostsCount} | هشدار: ${serverStats.alertsSent}`;
     pillEls.audioLine.textContent =
-      `${armTag} | ترک: ${hookedTrackIds.size} | \u200ERMS: ${currentRms.toFixed(3)}\u200E (${ctxFa}) | توکن: ${serverStats.geminiTotalTokens}`;
+      `${armTag} | ترک: ${getTotalTrackCount()} | \u200ERMS: ${currentRms.toFixed(3)}\u200E (${ctxFa}) | توکن: ${serverStats.geminiTotalTokens}`;
   }
 
   function renderPill() {
@@ -949,23 +1133,32 @@
     };
 
     const unlockBtn = makeBtn(
-      "🔊 فعال‌سازی صدا",
-      "باز کردن قفل صدای مرورگر و اتصال به صدای کلاس برای پایش صوتی",
-      () => {
-        initAudioPipeline().then((ctx) => {
-          if (ctx && ctx.state === "suspended") {
-            ctx.resume().then(() => {
-              showToast("صدای مرورگر فعال شد");
-              updatePill();
-            });
-          } else {
-            const stFa = ctx ? AUDIO_CTX_LABELS_FA[ctx.state] || ctx.state : "در دسترس نیست";
-            showToast(`وضعیت صدای مرورگر: ${stFa}`);
+      "🔓 باز کردن قفل صدا",
+      "باز کردن قفل صوتی مرورگر برای شنیدن صدای کلاس (بدون مصرف توکن Gemini)",
+      async () => {
+        try {
+          for (const ctx of externalAudioCtxs) {
+            if (ctx && ctx.state === "suspended") {
+              await ctx.resume().catch(() => {});
+            }
+          }
+          if (audioCtx && audioCtx.state === "suspended") {
+            await audioCtx.resume().catch(() => {});
+          } else if (externalAudioCtxs.size === 0 && !audioCtx) {
+            const ctx = await initAudioPipeline(false);
+            if (ctx && ctx.state === "suspended") {
+              await ctx.resume().catch(() => {});
+            }
           }
           for (const pc of trackedPCs) scanPeerReceivers(pc);
           scanMediaElements();
+          const st = getEffectiveAudioCtxState();
+          const stFa = AUDIO_CTX_LABELS_FA[st] || st;
+          showToast(`قفل صدا: ${stFa} | ترک‌های متصل: ${getTotalTrackCount()}`);
           updatePill();
-        });
+        } catch (_) {
+          showToast("خطا در باز کردن قفل صدا");
+        }
       }
     );
 
@@ -1027,7 +1220,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 6. DOM Boot Lifecycle (Runs after DOMContentLoaded while WebRTC hook is live)
+  // 6. DOM Boot Lifecycle (Runs after DOMContentLoaded while audio hooks live)
   // ---------------------------------------------------------------------------
   function bootDomUi() {
     renderPill();

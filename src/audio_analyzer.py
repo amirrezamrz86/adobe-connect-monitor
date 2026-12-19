@@ -1,10 +1,11 @@
 """
-Phase 3: Strategy C Ultra-Frugal Gemini Audio Analyzer.
+Phase 3: Strategy C Ultra-Frugal Gemini Audio Analyzer (Blind ASR + Local Matching).
 
 - Strictly routes outbound requests through PROXY_URL (httpx[socks]).
-- Compressed micro-prompt (~75 text tokens) with structured JSON schema & maxOutputTokens=256.
-- Strict `neighbor_call` guard: never allows loose guesses when NEIGHBOR_NAMES_FA is empty
-  or unmatched.
+- Blind verbatim Persian ASR micro-prompt (no student/neighbor names in prompt) to eliminate
+  prompt-priming name hallucinations on lightweight models.
+- Deterministic local matching in Python (`src.normalizer`) promotes verbatim transcripts
+  to `name_call` / `neighbor_call` and rejects ungrounded `a=2` / `n=True` claims.
 - Resilience: fast 1-retry + automatic failover from primary model (gemini-3.5-flash-lite)
   to fallback model (gemini-3.1-flash-lite) on HTTP 503/429/5xx or timeout.
 - Pure-Python 15-second audio ring buffer (stdlib `wave` concatenation, zero ffmpeg).
@@ -231,25 +232,16 @@ class GeminiAudioAnalyzer:
         }
 
     def build_micro_prompt(self) -> str:
-        """Compact ~75-token prompt minimizing recurring per-chunk text overhead."""
-        target_fa = ", ".join(self.config.target_names_fa) or "student"
-        target_fg = ", ".join(self.config.target_names_finglish) or ""
-        target_part = f"{target_fa} ({target_fg})" if target_fg else target_fa
-
-        if self.config.neighbor_names_fa:
-            neighbors = ",".join(self.config.neighbor_names_fa)
-            level2_desc = f"2(target or listed neighbor [{neighbors}] called)"
-            t_vals = "none|roll_call|name_call|neighbor_call|spot_check|chat_prompt"
-        else:
-            level2_desc = "2(target called)"
-            t_vals = "none|roll_call|name_call|spot_check|chat_prompt"
-
+        """
+        Blind verbatim Persian ASR + attendance classifier (37 words).
+        Intentionally omits student/neighbor names to prevent prompt-priming hallucinations.
+        """
         return (
-            f"Persian class audio. Target:{target_part}. "
-            f"Return JSON: a=0(lecture), 1(rollcall/poll/chat-check/spot-check), {level2_desc}; "
-            f"t={t_vals}; n=bool(target actually spoken); "
-            "s=verbatim Persian (max 8 words) if a>0 else '' (never invent target name)."
+            "Persian class audio. Transcribe spoken Persian verbatim in s (max 20 words, '' if unclear; never invent names). "
+            "Classify: a=0(normal lecture/Q&A), a=1(ONLY attendance/roll-call, reading student names, poll, or chat/mic check). "
+            "t='none' if a=0 else 'roll_call'|'spot_check'|'chat_prompt'. Always n=false."
         )
+
 
     async def start(self) -> None:
         if self._client is None:
@@ -285,16 +277,17 @@ class GeminiAudioAnalyzer:
                 }
             ],
             "generationConfig": {
+                "temperature": 0.0,
                 "responseMimeType": "application/json",
                 "responseSchema": {
                     "type": "OBJECT",
                     "properties": {
+                        "s": {"type": "STRING"},
                         "a": {"type": "INTEGER"},
                         "t": {"type": "STRING"},
                         "n": {"type": "BOOLEAN"},
-                        "s": {"type": "STRING"},
                     },
-                    "required": ["a", "t", "n", "s"],
+                    "required": ["s", "a", "t", "n"],
                 },
                 "maxOutputTokens": 256,
             },
@@ -320,9 +313,11 @@ class GeminiAudioAnalyzer:
     def _apply_guards(self, verdict: GeminiAudioVerdict) -> GeminiAudioVerdict:
         """
         Deterministic post-inference guardrails:
-        1. Local phonetic safety net: if snippet contains target name, ensure a=2, n=True.
-        2. Strict neighbor_call guard: forbid neighbor_call unless NEIGHBOR_NAMES_FA is
-           configured AND matched in the returned Persian snippet.
+        1. Local phonetic target match on verbatim transcript `s` -> promotes to a=2, n=True.
+        2. Local phonetic neighbor match on `s` -> promotes to a=2, t='neighbor_call'.
+        3. Rejects any ungrounded a=2 / n=True / name_call / neighbor_call claim whose
+           transcript does not actually match target or configured neighbors.
+        4. Rejects a>0 alerts with empty transcripts.
         """
         snippet = (verdict.s or "").strip()
 
@@ -337,30 +332,28 @@ class GeminiAudioAnalyzer:
             if hit_target:
                 return GeminiAudioVerdict(a=2, t="name_call", n=True, s=snippet)
 
-        is_neighbor_claim = verdict.t == "neighbor_call" or (verdict.a == 2 and not verdict.n)
-        if is_neighbor_claim:
-            neighbor_valid = False
-            if self.neighbor_fa_variants and snippet:
-                nb_hit, _, _ = match_name_in_text(
-                    snippet,
-                    self.neighbor_fa_variants,
-                    [],
-                    fa_threshold=80.0,
-                )
-                neighbor_valid = nb_hit
-
-            if neighbor_valid:
+        if snippet and self.neighbor_fa_variants:
+            nb_hit, _, _ = match_name_in_text(
+                snippet,
+                self.neighbor_fa_variants,
+                [],
+                fa_threshold=80.0,
+            )
+            if nb_hit:
                 return GeminiAudioVerdict(a=2, t="neighbor_call", n=False, s=snippet)
 
+        # Ungrounded level-2 or name claim (neither target nor neighbor matched in transcript)
+        if verdict.a == 2 or verdict.n or verdict.t in ("name_call", "neighbor_call"):
             norm_s = normalize_persian(snippet)
-            if any(cue in norm_s for cue in ROLLCALL_SNIPPET_CUES):
+            if snippet and any(cue in norm_s for cue in ROLLCALL_SNIPPET_CUES):
                 return GeminiAudioVerdict(a=1, t="roll_call", n=False, s=snippet)
             return GeminiAudioVerdict(a=0, t="none", n=False, s="")
 
-        if verdict.a == 0:
+        if verdict.a == 0 or not snippet:
             return GeminiAudioVerdict(a=0, t="none", n=False, s="")
 
-        return GeminiAudioVerdict(a=verdict.a, t=verdict.t, n=verdict.n, s=snippet)
+        clean_t = verdict.t if verdict.t in ("roll_call", "spot_check", "chat_prompt") else "roll_call"
+        return GeminiAudioVerdict(a=1, t=clean_t, n=False, s=snippet)
 
     def _verdict_to_alert(
         self,
@@ -498,6 +491,15 @@ class GeminiAudioAnalyzer:
             )
 
         guarded = self._apply_guards(raw_verdict)
+        logger.info(
+            "Audio [%s | %.1fs | %d tok]: a=%d t=%s | heard=%r",
+            model_used,
+            duration_sec,
+            t_tok,
+            guarded.a,
+            guarded.t,
+            raw_verdict.s,
+        )
         alert = self._verdict_to_alert(guarded, chat_fusion_summary=chat_fusion_summary)
 
         if alert is not None:
